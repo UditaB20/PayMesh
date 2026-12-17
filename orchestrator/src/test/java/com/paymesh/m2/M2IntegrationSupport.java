@@ -91,6 +91,8 @@ public abstract class M2IntegrationSupport {
             // Same file as docker compose; only the broker address and the heartbeat cadence differ here.
             .withEnv("DEBEZIUM_SINK_KAFKA_PRODUCER_BOOTSTRAP_SERVERS", "redpanda:19092")
             .withEnv("DEBEZIUM_SOURCE_HEARTBEAT_INTERVAL_MS", "1000")
+            // Same as compose: keep the image's OTel agent from overwriting the outbox traceparent header.
+            .withEnv("OTEL_ENABLED", "false")
             .withLogConsumer(new Slf4jLogConsumer(LoggerFactory.getLogger("debezium")).withSeparateOutputStreams())
             .withExposedPorts(8080)
             // Ready = Quarkus readiness probe is UP *and* the connector has opened the replication stream

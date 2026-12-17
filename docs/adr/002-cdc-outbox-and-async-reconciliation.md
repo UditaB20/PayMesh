@@ -37,7 +37,9 @@ wrapped in a `{"schema":...,"payload":...}` envelope. Debezium Server 3.7.1 has 
 format (3.8 adds one), so string headers arrive JSON-quoted (`"00-...-01"`). The orchestrator's
 `DebeziumHeaderInterceptor` is a Kafka `ConsumerInterceptor` that runs inside `poll()`, before Spring
 Kafka's observation reads the headers. It unquotes `traceparent`, `eventType` and `id`, so W3C extraction
-works. We checked both behaviours by hand against the 3.7.1.Final and 3.8.0.Final distributions.
+works. The official image attaches the OpenTelemetry Java agent (`OTEL_ENABLED=true`), and its Kafka
+producer instrumentation overwrites `traceparent` with a new trace. Compose and Testcontainers set
+`OTEL_ENABLED=false` for Debezium Server. We checked both behaviours by hand against the 3.7.1.Final and 3.8.0.Final distributions.
 
 Delivery is at-least-once (Debezium resumes from its last flushed offset after a crash). Consumers
 deduplicate by the `id` header, which is the outbox row id.

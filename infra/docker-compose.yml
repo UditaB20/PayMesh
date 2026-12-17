@@ -44,6 +44,10 @@ services:
 
   debezium-server:
     image: quay.io/debezium/server:3.7.1.Final
+    environment:
+      # The official image attaches the OpenTelemetry Java agent, whose Kafka producer instrumentation
+      # overwrites the outbox traceparent header. The trace must come from the outbox row.
+      OTEL_ENABLED: "false"
     volumes:
       - ./debezium/application.properties:/debezium/config/application.properties:ro
       - debezium-data:/debezium/data
