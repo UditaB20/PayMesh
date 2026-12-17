@@ -1,0 +1,54 @@
+# Milestone 1 stack: PostgreSQL 18 + PSP chaos simulator + orchestrator.
+# Debezium Server, Redpanda, Redis and the OTel stack arrive in Milestones 2 and 3.
+#   docker compose -f infra/docker-compose.yml up --build
+name: paymesh
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_slot_wal_keep_size=2GB"]
+    environment:
+      POSTGRES_DB: paymesh
+      POSTGRES_USER: paymesh
+      POSTGRES_PASSWORD: paymesh
+    ports:
+      - "5432:5432"
+    volumes:
+      # PostgreSQL 18+ images keep data under /var/lib/postgresql (not .../data).
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paymesh -d paymesh"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  psp-simulator:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        MODULE: psp-simulator
+    ports:
+      - "8081:8081"
+
+  orchestrator:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        MODULE: orchestrator
+    environment:
+      PAYMESH_DB_URL: jdbc:postgresql://postgres:5432/paymesh
+      PAYMESH_DB_USER: paymesh
+      PAYMESH_DB_PASSWORD: paymesh
+      PAYMESH_PSP_BASE_URL: http://psp-simulator:8081
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      psp-simulator:
+        condition: service_started
+
+volumes:
+  pgdata:

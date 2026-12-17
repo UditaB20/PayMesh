@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Gradle check (Java 25 + Testcontainers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Pre-pull PostgreSQL 18 for Testcontainers
+        run: docker pull postgres:18-alpine
+
+      - name: ./gradlew clean check
+        run: ./gradlew clean check --console=plain
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports
+          path: |
+            **/build/reports/tests/
+            **/build/test-results/
+          if-no-files-found: ignore
+
+  docker:
+    name: Docker image (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [orchestrator, psp-simulator]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build ${{ matrix.module }} image
+        run: docker build --build-arg MODULE=${{ matrix.module }} -t paymesh/${{ matrix.module }}:ci .
+
+      - name: Smoke-test the image starts a JVM
+        run: docker run --rm --entrypoint java paymesh/${{ matrix.module }}:ci -version
