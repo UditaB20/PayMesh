@@ -24,6 +24,9 @@ import java.util.Map;
  * @param dropDelayMs              how long a dropped/lost response is held (default 5000)
  * @param inquiryStallMs           how long a failing status inquiry stalls (default 3000)
  * @param binOverrides             per-card-BIN overrides of latency and decline rates
+ * @param statusInquiryStatusOverride if set, every status inquiry answers HTTP 200 with this status
+ *                                 (e.g. PENDING, PROCESSING, FAILED) instead of the stored truth
+ * @param statusInquiryHttpStatus  if set, every status inquiry answers with this HTTP error code (e.g. 503)
  */
 public record ChaosProfile(
         Long baseLatencyMs,
@@ -38,7 +41,9 @@ public record ChaosProfile(
         Double outOfOrderWebhookRate,
         Long dropDelayMs,
         Long inquiryStallMs,
-        Map<String, BinOverride> binOverrides) {
+        Map<String, BinOverride> binOverrides,
+        String statusInquiryStatusOverride,
+        Integer statusInquiryHttpStatus) {
 
     public static final long DEFAULT_DROP_DELAY_MS = 5_000;
     public static final long DEFAULT_INQUIRY_STALL_MS = 3_000;
@@ -62,7 +67,8 @@ public record ChaosProfile(
 
     /** Healthy PSP: 20ms latency, every authorization captured. */
     public static ChaosProfile healthy() {
-        return new ChaosProfile(20L, 20L, null, null, null, null, null, null, null, null, null, null, Map.of());
+        return new ChaosProfile(20L, 20L, null, null, null, null, null, null, null, null, null, null, Map.of(),
+                null, null);
     }
 
     private static long orZero(Long v) {
@@ -92,7 +98,9 @@ public record ChaosProfile(
                 outOfOrderWebhookRate,
                 dropDelayMs,
                 inquiryStallMs,
-                Map.of());
+                Map.of(),
+                statusInquiryStatusOverride,
+                statusInquiryHttpStatus);
     }
 
     /** Per-BIN override; {@code null} fields inherit from the PSP-wide profile. */

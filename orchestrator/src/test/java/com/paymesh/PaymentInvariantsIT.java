@@ -20,6 +20,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
+import com.paymesh.persistence.OutboxWriter;
 import com.paymesh.simulator.PspSimulatorApplication;
 import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.HikariPoolMXBean;
@@ -31,6 +32,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -39,6 +42,8 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -80,6 +85,12 @@ class PaymentInvariantsIT {
 
     @Autowired
     DataSource dataSource;
+
+    @Autowired
+    OutboxWriter outboxWriter;
+
+    @Autowired
+    PlatformTransactionManager txManager;
 
     @DynamicPropertySource
     static void wireSimulator(DynamicPropertyRegistry registry) {
@@ -149,12 +160,36 @@ class PaymentInvariantsIT {
                 responses.add(f.get());
             }
 
-            Set<Integer> codes = responses.stream().map(HttpResponse::statusCode).collect(Collectors.toSet());
-            assertThat(codes).isSubsetOf(200, 202);
-            assertThat(responses).anyMatch(r -> r.statusCode() == 200);
+            // Every one of the 50 threads: no 5xx, and a body that matches its status code.
+            assertThat(responses).noneMatch(r -> r.statusCode() >= 500);
+            assertThat(responses).allSatisfy(r -> assertThat(r.statusCode()).isIn(200, 202));
+            long ok = responses.stream().filter(r -> r.statusCode() == 200).count();
+            long accepted = responses.stream().filter(r -> r.statusCode() == 202).count();
+            assertThat(ok + accepted).isEqualTo(n);
+            assertThat(ok).as("the winner, plus any duplicate arriving after it finished").isGreaterThanOrEqualTo(1);
+            assertThat(accepted).as("duplicates that hit the in-flight payment").isGreaterThanOrEqualTo(1);
+            for (HttpResponse<String> r : responses) {
+                JsonNode p = json(r);
+                if (r.statusCode() == 200) {
+                    assertThat(p.get("status").asString()).isEqualTo("SUCCEEDED");
+                    assertThat(p.hasNonNull("winningAttemptId")).isTrue();
+                } else {
+                    assertThat(p.get("status").asString()).isEqualTo("PROCESSING");
+                    assertThat(p.has("winningAttemptId")).isFalse();
+                }
+            }
             Set<String> paymentIds = responses.stream().map(r -> json(r).get("paymentId").asString())
                     .collect(Collectors.toSet());
             assertThat(paymentIds).hasSize(1);
+            System.out.printf("50-way duplicate burst: %d x 200 SUCCEEDED, %d x 202 PROCESSING, 0 x 5xx%n", ok, accepted);
+
+            // Duplicates arriving after completion get the terminal result.
+            List<HttpResponse<String>> late = concurrently(10, () -> postPayment("merchant-1", key, body));
+            assertThat(late).allSatisfy(r -> {
+                assertThat(r.statusCode()).isEqualTo(200);
+                assertThat(json(r).get("status").asString()).isEqualTo("SUCCEEDED");
+                assertThat(json(r).get("paymentId").asString()).isEqualTo(paymentIds.iterator().next());
+            });
 
             UUID paymentId = UUID.fromString(paymentIds.iterator().next());
             assertThat(jdbc.sql("SELECT count(*) FROM payments WHERE merchant_id = 'merchant-1' "
@@ -183,17 +218,39 @@ class PaymentInvariantsIT {
         assertThat(stats("PSP_A").get("authorizeRequests").asLong()).isEqualTo(1);
     }
 
-    @Test
-    @DisplayName("Reusing an Idempotency-Key with a different payload is rejected with 409")
-    void idempotencyKeyWithDifferentPayloadIsRejected() throws Exception {
+    @ParameterizedTest(name = "changed field: {0}")
+    @ValueSource(strings = {"amountMinor", "currency", "cardBin", "cardToken"})
+    @DisplayName("Reusing an Idempotency-Key: identical payload replays the original, any changed field is 409")
+    void idempotencyKeyReuseWithChangedFieldIsRejected(String changedField) throws Exception {
         String key = "idem-" + UUID.randomUUID();
-        assertThat(postPayment("merchant-1", key, paymentBody(1_000, "USD", "424242", "tok_a")).statusCode())
-                .isEqualTo(200);
+        Map<String, Object> original = Map.of("amountMinor", 1_000, "currency", "USD", "cardBin", "424242",
+                "cardToken", "tok_a");
+        Map<String, Object> changed = new java.util.HashMap<>(original);
+        changed.put(changedField, switch (changedField) {
+            case "amountMinor" -> 2_000;
+            case "currency" -> "EUR";
+            case "cardBin" -> "411111";
+            default -> "tok_b";
+        });
 
-        HttpResponse<String> conflict = postPayment("merchant-1", key, paymentBody(2_000, "USD", "424242", "tok_a"));
+        HttpResponse<String> first = postPayment("merchant-1", key, JSON.writeValueAsString(original));
+        HttpResponse<String> replay = postPayment("merchant-1", key, JSON.writeValueAsString(original));
+        HttpResponse<String> conflict = postPayment("merchant-1", key, JSON.writeValueAsString(changed));
+
+        assertThat(first.statusCode()).isEqualTo(200);
+        assertThat(replay.statusCode()).isEqualTo(200);
+        assertThat(json(replay).get("paymentId").asString()).isEqualTo(json(first).get("paymentId").asString());
+        assertThat(json(replay).get("status").asString()).isEqualTo("SUCCEEDED");
+        assertThat(json(replay).get("winningAttemptId").asString())
+                .isEqualTo(json(first).get("winningAttemptId").asString());
 
         assertThat(conflict.statusCode()).isEqualTo(409);
         assertThat(json(conflict).get("code").asString()).isEqualTo("IDEMPOTENCY_PAYLOAD_MISMATCH");
+        assertThat(json(conflict).has("paymentId")).as("must not return the original payment").isFalse();
+
+        assertThat(jdbc.sql("SELECT count(*) FROM payments WHERE merchant_id = 'merchant-1' "
+                + "AND merchant_idempotency_key = :k").param("k", key).query(Long.class).single()).isEqualTo(1);
+        assertThat(stats("PSP_A").get("authorizeRequests").asLong()).isEqualTo(1);
         assertThat(totalCaptures()).isEqualTo(1);
     }
 
@@ -353,6 +410,162 @@ class PaymentInvariantsIT {
         assertThat(totalCaptures()).isEqualTo(1);
     }
 
+    @Test
+    @DisplayName("50 concurrent duplicates on a hard decline: no 5xx, 202 while in flight, 402 once declined")
+    void concurrentDuplicatesOnHardDecline() throws Exception {
+        chaos("PSP_A", Map.of("hardDeclineRate", 1.0, "baseLatencyMs", 300));
+        String key = "idem-" + UUID.randomUUID();
+        String body = paymentBody(5_000, "INR", "424242", "tok_hard_concurrent");
+
+        List<HttpResponse<String>> responses = concurrently(50, () -> postPayment("merchant-1", key, body));
+
+        assertThat(responses).allSatisfy(r -> assertThat(r.statusCode()).isIn(202, 402));
+        assertThat(responses).anyMatch(r -> r.statusCode() == 402);
+        for (HttpResponse<String> r : responses) {
+            assertThat(json(r).get("status").asString()).isEqualTo(r.statusCode() == 402 ? "DECLINED" : "PROCESSING");
+        }
+        List<HttpResponse<String>> late = concurrently(10, () -> postPayment("merchant-1", key, body));
+        assertThat(late).allSatisfy(r -> {
+            assertThat(r.statusCode()).isEqualTo(402);
+            assertThat(json(r).get("status").asString()).isEqualTo("DECLINED");
+        });
+        assertThat(stats("PSP_A").get("authorizeRequests").asLong()).isEqualTo(1);
+        assertThat(stats("PSP_B").get("authorizeRequests").asLong()).isZero();
+        assertThat(totalCaptures()).isZero();
+    }
+
+    @ParameterizedTest(name = "inquiry answers HTTP 200 status={0}")
+    @ValueSource(strings = {"PENDING", "PROCESSING", "AUTHORIZED"})
+    @DisplayName("Status inquiry in an intermediate state keeps ATTEMPT_UNKNOWN, returns 202, never fails over")
+    void intermediateInquiryStatusEscalatesToReconciliation(String inquiryStatus) throws Exception {
+        chaos("PSP_A", Map.of("timeoutDropRate", 1.0, "dropDelayMs", 3_000,
+                "statusInquiryStatusOverride", inquiryStatus));
+        assertEscalatedWithoutFailover();
+    }
+
+    @ParameterizedTest(name = "inquiry answers HTTP {0}")
+    @ValueSource(ints = {500, 502, 503})
+    @DisplayName("Status inquiry 5xx keeps ATTEMPT_UNKNOWN, returns 202, never fails over")
+    void inquiryServerErrorEscalatesToReconciliation(int httpStatus) throws Exception {
+        chaos("PSP_A", Map.of("timeoutDropRate", 1.0, "dropDelayMs", 3_000, "statusInquiryHttpStatus", httpStatus));
+        assertEscalatedWithoutFailover();
+    }
+
+    @Test
+    @DisplayName("Status inquiry explicitly confirming FAILED allows failover to PSP-B")
+    void inquiryConfirmedFailedFailsOver() throws Exception {
+        chaos("PSP_A", Map.of("requestLossRate", 1.0, "dropDelayMs", 3_000, "statusInquiryStatusOverride", "FAILED"));
+
+        HttpResponse<String> response = postPayment("merchant-1", "idem-" + UUID.randomUUID(),
+                paymentBody(49_900, "INR", "424242", "tok_inquiry_failed"));
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        JsonNode attempts = json(response).get("attempts");
+        assertThat(attempts).hasSize(2);
+        assertThat(attempts.get(0).get("status").asString()).isEqualTo("FAILED_RETRYABLE");
+        assertThat(attempts.get(1).get("pspId").asString()).isEqualTo("PSP_B");
+        assertThat(attempts.get(1).get("status").asString()).isEqualTo("SUCCEEDED");
+        assertThat(totalCaptures()).isEqualTo(1);
+    }
+
+    private void assertEscalatedWithoutFailover() throws Exception {
+        HttpResponse<String> response = postPayment("merchant-1", "idem-" + UUID.randomUUID(),
+                paymentBody(49_900, "INR", "424242", "tok_inquiry_intermediate"));
+
+        assertThat(response.statusCode()).isEqualTo(202);
+        JsonNode payment = json(response);
+        assertThat(payment.get("status").asString()).isEqualTo("PENDING_RECONCILIATION");
+        assertThat(payment.get("attempts")).hasSize(1);
+        assertThat(payment.get("attempts").get(0).get("status").asString()).isEqualTo("ATTEMPT_UNKNOWN");
+        assertThat(payment.get("attempts").get(0).hasNonNull("nextReconcileAt")).isTrue();
+        assertThat(stats("PSP_A").get("statusInquiries").asLong()).isEqualTo(1);
+        assertThat(stats("PSP_B").get("authorizeRequests").asLong()).isZero();
+        assertThat(stats("PSP_C").get("authorizeRequests").asLong()).isZero();
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Outbox: INSERT + DELETE must reach PostgreSQL (and its WAL) even though the table stays empty
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("Outbox writer issues a real INSERT and DELETE inside the caller's transaction")
+    void outboxInsertAndDeleteAreExecutedInTheSameTransaction() {
+        UUID aggregateId = UUID.randomUUID();
+        long[] delta = new TransactionTemplate(txManager).execute(status -> {
+            // pg_stat_xact_* shows what this backend has sent to Postgres but not yet flushed to the
+            // cumulative stats (it can include earlier work on this pooled connection), so diff around the call.
+            long[] before = xactOutboxStats();
+            outboxWriter.publish(OutboxWriter.PAYMENT_STATE_CHANGED, aggregateId, "Probe", Map.of("probe", true));
+            long[] after = xactOutboxStats();
+            return new long[] {after[0] - before[0], after[1] - before[1]};
+        });
+        assertThat(delta[0]).as("INSERTs sent to Postgres").isEqualTo(1);
+        assertThat(delta[1]).as("DELETEs sent to Postgres").isEqualTo(1);
+    }
+
+    private long[] xactOutboxStats() {
+        Map<String, Object> row = jdbc.sql("""
+                        SELECT n_tup_ins, n_tup_del FROM pg_stat_xact_user_tables WHERE relname = 'outbox_events'""")
+                .query().singleRow();
+        return new long[] {((Number) row.get("n_tup_ins")).longValue(), ((Number) row.get("n_tup_del")).longValue()};
+    }
+
+    @Test
+    @DisplayName("A finalized payment leaves outbox_events empty, but its INSERTs and DELETEs are in stats and the WAL")
+    void outboxEventsReachTheWalWhileTheTableStaysEmpty() throws Exception {
+        String slot = "paymesh_it_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        jdbc.sql("SELECT pg_create_logical_replication_slot(:slot, 'test_decoding')").param("slot", slot)
+                .query().listOfRows();
+        try {
+            long[] before = outboxTupleStats();
+
+            HttpResponse<String> response = postPayment("merchant-1", "idem-" + UUID.randomUUID(),
+                    paymentBody(49_900, "INR", "424242", "tok_outbox"));
+            assertThat(response.statusCode()).isEqualTo(200);
+            String paymentId = json(response).get("paymentId").asString();
+
+            assertThat(jdbc.sql("SELECT count(*) FROM outbox_events").query(Long.class).single()).isZero();
+
+            // A successful first attempt emits 2 events: attempt telemetry + payment state change.
+            long deadline = System.currentTimeMillis() + 20_000;
+            long[] after = outboxTupleStats();
+            while ((after[0] - before[0] < 2 || after[1] - before[1] < 2) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(200); // other backends flush their table stats about once per second when idle
+                after = outboxTupleStats();
+            }
+            System.out.printf("outbox_events: rows=0, n_tup_ins +%d, n_tup_del +%d%n",
+                    after[0] - before[0], after[1] - before[1]);
+            assertThat(after[0] - before[0]).as("n_tup_ins delta").isEqualTo(2);
+            assertThat(after[1] - before[1]).as("n_tup_del delta").isEqualTo(2);
+
+            // What Debezium will actually read: the logically decoded WAL.
+            List<String> changes = jdbc.sql("SELECT data FROM pg_logical_slot_get_changes(:slot, NULL, NULL)")
+                    .param("slot", slot).query(String.class).list();
+            List<String> outboxInserts = changes.stream()
+                    .filter(c -> c.startsWith("table public.outbox_events: INSERT") && c.contains(paymentId))
+                    .toList();
+            long outboxDeletes = changes.stream()
+                    .filter(c -> c.startsWith("table public.outbox_events: DELETE")).count();
+            assertThat(outboxInserts).hasSize(2);
+            assertThat(outboxInserts).anyMatch(c -> c.contains("payment.attempt.telemetry"));
+            assertThat(outboxInserts).anyMatch(c -> c.contains("payment.state.changed")
+                    && c.contains("PaymentSucceeded"));
+            assertThat(outboxDeletes).isEqualTo(2);
+        } finally {
+            jdbc.sql("SELECT pg_drop_replication_slot(:slot)").param("slot", slot).query().listOfRows();
+        }
+    }
+
+    /** {n_tup_ins, n_tup_del} for outbox_events from the cumulative statistics system. */
+    private long[] outboxTupleStats() {
+        jdbc.sql("SELECT pg_stat_force_next_flush()").query().listOfRows();
+        jdbc.sql("SELECT pg_stat_clear_snapshot()").query().listOfRows();
+        Map<String, Object> row = jdbc.sql("""
+                        SELECT n_tup_ins, n_tup_del FROM pg_stat_user_tables WHERE relname = 'outbox_events'""")
+                .query().singleRow();
+        return new long[] {((Number) row.get("n_tup_ins")).longValue(), ((Number) row.get("n_tup_del")).longValue()};
+    }
+
     // ---------------------------------------------------------------------------------------------
     // M1 gate (4): HikariCP active connections stay flat during a 2s PSP stall
     // ---------------------------------------------------------------------------------------------
@@ -431,6 +644,26 @@ class PaymentInvariantsIT {
                 .timeout(Duration.ofSeconds(30))
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build());
+    }
+
+    private static List<HttpResponse<String>> concurrently(int n,
+            java.util.concurrent.Callable<HttpResponse<String>> call) throws Exception {
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<HttpResponse<String>>> futures = new ArrayList<>();
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < n; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return call.call();
+                }));
+            }
+            start.countDown();
+            List<HttpResponse<String>> out = new ArrayList<>();
+            for (Future<HttpResponse<String>> f : futures) {
+                out.add(f.get());
+            }
+            return out;
+        }
     }
 
     private static String paymentBody(long amountMinor, String currency, String cardBin, String cardToken) {

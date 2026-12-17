@@ -19,4 +19,27 @@ public record StatusInquiryResult(Status status, String pspTransactionId, String
     public static StatusInquiryResult unknown() {
         return new StatusInquiryResult(Status.UNKNOWN, null, null);
     }
+
+    /**
+     * Maps a status-inquiry HTTP response. Only an explicit NOT_FOUND (404 or body) or an explicit
+     * failure/decline lets the caller fail over. Everything else, including PENDING, PROCESSING,
+     * AUTHORIZED, any 5xx or an unreadable body, is {@link Status#UNKNOWN}: money may still move.
+     */
+    public static StatusInquiryResult fromResponse(int httpStatus, PspAuthorizeResponse body) {
+        if (httpStatus == 404) {
+            return new StatusInquiryResult(Status.NOT_FOUND, null, null);
+        }
+        if (httpStatus != 200 || body == null || body.status() == null) {
+            return unknown();
+        }
+        return switch (body.status()) {
+            case "CAPTURED" -> new StatusInquiryResult(Status.CAPTURED, body.pspTransactionId(), null);
+            case "DECLINED" -> new StatusInquiryResult(
+                    "HARD".equals(body.declineType()) ? Status.HARD_DECLINED : Status.FAILED,
+                    body.pspTransactionId(), body.declineCode());
+            case "FAILED" -> new StatusInquiryResult(Status.FAILED, body.pspTransactionId(), body.declineCode());
+            case "NOT_FOUND" -> new StatusInquiryResult(Status.NOT_FOUND, null, null);
+            default -> unknown(); // PENDING, PROCESSING, AUTHORIZED, anything new
+        };
+    }
 }

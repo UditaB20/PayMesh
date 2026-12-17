@@ -62,8 +62,9 @@ curl -X POST localhost:8080/v1/payments -H 'Content-Type: application/json' \
 | `RETRYABLE_FAILURE` | 429, 503, connection refused / connect timeout, 402 SOFT | attempt `FAILED_RETRYABLE`, fail over (max 2) |
 | `AMBIGUOUS_TIMEOUT` | read timeout, 500/502/504, reset, unreadable 2xx | attempt `ATTEMPT_UNKNOWN`, then one 800ms status inquiry |
 
-After an ambiguous outcome the status inquiry decides: `CAPTURED` finalizes as `SUCCEEDED`; `NOT_FOUND` or
-`FAILED` marks the attempt `FAILED_RETRYABLE` and fails over; anything else parks the payment in
+After an ambiguous outcome the status inquiry decides: `CAPTURED` finalizes as `SUCCEEDED`; an explicit `NOT_FOUND` or
+`FAILED` marks the attempt `FAILED_RETRYABLE` and fails over; anything else (`PENDING`, `PROCESSING`, `AUTHORIZED`,
+any 5xx, a timeout or an unreadable body) parks the payment in
 `PENDING_RECONCILIATION` with `next_reconcile_at = now() + 5s`, emits `payment.reconcile.required`, and returns `202`.
 If all failovers are used up without any charge, the payment is `FAILED` (`502`).
 
@@ -79,6 +80,8 @@ If all failovers are used up without any charge, the payment is `FAILED` (`502`)
 | `requestLossRate` | nothing stored, response held `dropDelayMs` (status inquiry says NOT_FOUND) |
 | `unavailableRate` | 503 without processing |
 | `statusInquiryFailureRate` | status inquiry stalls `inquiryStallMs` (default 3s), then 504 |
+| `statusInquiryStatusOverride` | status inquiry answers 200 with this status (e.g. `PENDING`, `PROCESSING`, `FAILED`) |
+| `statusInquiryHttpStatus` | status inquiry answers with this HTTP error code (e.g. `503`) |
 | `binOverrides` | per-BIN latency / decline / drop overrides |
 | `duplicateWebhookRate`, `outOfOrderWebhookRate` | accepted, used from Milestone 2 |
 
@@ -98,9 +101,16 @@ so timeouts and dropped responses go over real sockets. After every test it also
 | Ambiguous timeout, PSP-A never got it | inquiry NOT_FOUND, failover to PSP_B, 1 capture total |
 | Ambiguous timeout + inquiry fails | 202, `PENDING_RECONCILIATION`, attempt `ATTEMPT_UNKNOWN` with `next_reconcile_at` ≈ now+5s, 0 failovers |
 | HikariCP during a ~2s PSP stall | 40 concurrent payments (4x pool), 0 active connections and 0 waiting threads mid-stall |
+| Outbox reaches the WAL | table stays empty, `pg_stat_user_tables` `n_tup_ins`/`n_tup_del` each +2, and a `test_decoding` slot sees 2 `INSERT`s + 2 `DELETE`s on `outbox_events` |
+| Inquiry in an intermediate state | `PENDING` / `PROCESSING` / `AUTHORIZED` / 500 / 502 / 503 all give 202 + `ATTEMPT_UNKNOWN`, no failover; explicit `FAILED` fails over |
 | Extras | soft-decline failover, failover cap (3 attempts → `FAILED`), replay without a second PSP call, 409 on payload mismatch |
 
 Plus `OutcomeClassifierTest` unit tests for each bucket.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push and pull request: `./gradlew clean check` on Java 25 (Temurin) with
+Testcontainers, and a `docker build` of both images (`orchestrator`, `psp-simulator`).
 
 ## Notes
 

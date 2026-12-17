@@ -64,30 +64,8 @@ public class PspClient {
         try {
             return inquiryClient.get()
                     .uri("/psp/{pspId}/payments/{key}", psp.name(), pspAttemptKey)
-                    .exchange((request, response) -> {
-                        int status = response.getStatusCode().value();
-                        if (status == 404) {
-                            return new StatusInquiryResult(StatusInquiryResult.Status.NOT_FOUND, null, null);
-                        }
-                        if (status != 200) {
-                            return StatusInquiryResult.unknown();
-                        }
-                        PspAuthorizeResponse body = readBody(response);
-                        if (body == null || body.status() == null) {
-                            return StatusInquiryResult.unknown();
-                        }
-                        return switch (body.status()) {
-                            case "CAPTURED" -> new StatusInquiryResult(StatusInquiryResult.Status.CAPTURED,
-                                    body.pspTransactionId(), null);
-                            case "DECLINED" -> new StatusInquiryResult("HARD".equals(body.declineType())
-                                    ? StatusInquiryResult.Status.HARD_DECLINED
-                                    : StatusInquiryResult.Status.FAILED, body.pspTransactionId(), body.declineCode());
-                            case "FAILED" -> new StatusInquiryResult(StatusInquiryResult.Status.FAILED,
-                                    body.pspTransactionId(), body.declineCode());
-                            case "NOT_FOUND" -> new StatusInquiryResult(StatusInquiryResult.Status.NOT_FOUND, null, null);
-                            default -> StatusInquiryResult.unknown();
-                        };
-                    });
+                    .exchange((request, response) -> StatusInquiryResult.fromResponse(
+                            response.getStatusCode().value(), readBody(response)));
         } catch (RuntimeException e) {
             return StatusInquiryResult.unknown();
         }

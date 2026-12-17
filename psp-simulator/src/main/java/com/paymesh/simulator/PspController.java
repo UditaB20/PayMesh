@@ -106,7 +106,15 @@ public class PspController {
             Thread.sleep(profile.inquiryStallMs());
             return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT).body(Map.of("error", "INQUIRY_TIMEOUT"));
         }
+        if (profile.statusInquiryHttpStatus() != null) {
+            return ResponseEntity.status(profile.statusInquiryHttpStatus()).body(Map.of("error", "INQUIRY_ERROR"));
+        }
         Charge charge = psp.charges.get(pspAttemptKey);
+        if (profile.statusInquiryStatusOverride() != null) {
+            return ResponseEntity.ok(new AuthorizeResponse(pspId, pspAttemptKey,
+                    charge == null ? null : charge.pspTransactionId(), profile.statusInquiryStatusOverride(), null,
+                    null));
+        }
         if (charge == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(new AuthorizeResponse(pspId, pspAttemptKey, null, "NOT_FOUND", null, null));
