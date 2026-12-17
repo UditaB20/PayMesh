@@ -106,6 +106,7 @@ public class PaymentAttempt {
     public void setDeclineCode(String declineCode) { this.declineCode = declineCode; }
     public void setLatencyMs(Integer latencyMs) { this.latencyMs = latencyMs; }
     public void setNextReconcileAt(Instant nextReconcileAt) { this.nextReconcileAt = nextReconcileAt; }
+    public void setReconcileRetries(int reconcileRetries) { this.reconcileRetries = reconcileRetries; }
 
     public void setPspTransactionId(String pspTransactionId) {
         if (pspTransactionId != null) {

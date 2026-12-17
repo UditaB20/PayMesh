@@ -2,6 +2,8 @@ package com.paymesh.persistence;
 
 import java.util.UUID;
 
+import com.paymesh.messaging.TraceparentSupport;
+
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -11,8 +13,9 @@ import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Zero-bloat transactional outbox: the event row is inserted and deleted in the caller's transaction.
- * PostgreSQL still writes the INSERT to the WAL, which is what Debezium tails (Milestone 2), while the
- * table itself stays permanently empty.
+ * PostgreSQL still writes the INSERT to the WAL, which is what Debezium tails, while the table itself
+ * stays permanently empty. The active W3C {@code traceparent} is stored with each event, and Debezium's
+ * EventRouter turns it into a Kafka header so consumers continue the originating trace.
  */
 @Component
 public class OutboxWriter {
@@ -23,10 +26,12 @@ public class OutboxWriter {
 
     private final JdbcClient jdbc;
     private final JsonMapper json;
+    private final TraceparentSupport tracing;
 
-    public OutboxWriter(JdbcClient jdbc, JsonMapper json) {
+    public OutboxWriter(JdbcClient jdbc, JsonMapper json, TraceparentSupport tracing) {
         this.jdbc = jdbc;
         this.json = json;
+        this.tracing = tracing;
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
@@ -40,7 +45,7 @@ public class OutboxWriter {
                 .param("aggregatetype", aggregateType)
                 .param("aggregateid", aggregateId.toString())
                 .param("type", eventType)
-                .param("traceparent", null, java.sql.Types.VARCHAR)
+                .param("traceparent", tracing.current().orElse(null), java.sql.Types.VARCHAR)
                 .param("payload", json.writeValueAsString(payload))
                 .update();
         jdbc.sql("DELETE FROM outbox_events WHERE id = :id").param("id", id).update();

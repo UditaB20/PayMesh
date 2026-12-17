@@ -2,11 +2,9 @@ package com.paymesh.core;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
-import com.paymesh.persistence.OutboxWriter;
 import com.paymesh.persistence.Payment;
 import com.paymesh.persistence.PaymentAttempt;
 import com.paymesh.persistence.PaymentAttemptRepository;
@@ -18,9 +16,14 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Every database transaction of the payment flow lives here, and nothing here performs IO other than
- * JDBC. Each method is one short transaction (TX-1 "reserve" or TX-2 "finalize/escalate"); the PSP
- * call happens in {@link PaymentOrchestrationService} between them with no connection held.
+ * Every database transaction of the synchronous payment flow lives here, and nothing here performs IO
+ * other than JDBC. Each method is one short transaction (TX-1 "reserve" or TX-2 "finalize/escalate");
+ * the PSP call happens in {@link PaymentOrchestrationService} between them with no connection held.
+ *
+ * <p>Since Milestone 2 webhooks and the reconciler can settle an attempt concurrently with the request
+ * thread. Every TX-2 therefore locks the payment row, then the attempt row, applies its outcome only if
+ * it is a forward transition ({@link AttemptRank}), and returns the attempt's resulting status so the
+ * request thread can follow whatever actually happened.
  */
 @Component
 public class PaymentTxHelper {
@@ -37,16 +40,23 @@ public class PaymentTxHelper {
     public record Existing(PaymentView payment) implements Reservation {
     }
 
+    /** What a TX-2 left behind: the attempt's status after the TX, plus a refund this TX must execute. */
+    public record Settled(AttemptStatus attemptStatus, Optional<RefundTicket> refund) {
+    }
+
     private final PaymentRepository payments;
     private final PaymentAttemptRepository attempts;
-    private final OutboxWriter outbox;
+    private final PaymentEvents events;
+    private final SettlementRules rules;
     private final Duration reconcileDelay;
 
-    public PaymentTxHelper(PaymentRepository payments, PaymentAttemptRepository attempts, OutboxWriter outbox,
+    public PaymentTxHelper(PaymentRepository payments, PaymentAttemptRepository attempts, PaymentEvents events,
+                           SettlementRules rules,
                            @Value("${paymesh.reconcile.initial-delay:5s}") Duration reconcileDelay) {
         this.payments = payments;
         this.attempts = attempts;
-        this.outbox = outbox;
+        this.events = events;
+        this.rules = rules;
         this.reconcileDelay = reconcileDelay;
     }
 
@@ -71,10 +81,17 @@ public class PaymentTxHelper {
         return new Created(insertAttempt(paymentId, 1, firstPsp));
     }
 
-    /** TX-1 for a failover attempt (#2, #3) on an existing PROCESSING payment. */
+    /**
+     * TX-1 for a failover attempt (#2, #3). Returns empty if the payment is no longer PROCESSING, e.g.
+     * because a webhook already reported a capture on an earlier attempt: no new charge is started then.
+     */
     @Transactional
-    public AttemptRef reserveNextAttempt(UUID paymentId, int attemptNumber, PspId psp) {
-        return insertAttempt(paymentId, attemptNumber, psp);
+    public Optional<AttemptRef> reserveNextAttempt(UUID paymentId, int attemptNumber, PspId psp) {
+        Payment payment = payments.lockById(paymentId).orElseThrow();
+        if (payment.getStatus() != PaymentStatus.PROCESSING) {
+            return Optional.empty();
+        }
+        return Optional.of(insertAttempt(paymentId, attemptNumber, psp));
     }
 
     private AttemptRef insertAttempt(UUID paymentId, int attemptNumber, PspId psp) {
@@ -86,72 +103,101 @@ public class PaymentTxHelper {
 
     // ------------------------------------------------------------------ TX-2
 
-    /** TX-2: the attempt captured. Attempt SUCCEEDED, payment SUCCEEDED with this winning attempt. */
+    /**
+     * TX-2: the attempt captured. Goes through {@link SettlementRules#confirmCapture}, which makes it the
+     * winner, or (if another attempt already won) hands back a refund ticket for it.
+     */
     @Transactional
-    public void finalizeSucceeded(AttemptRef ref, OutcomeCategory category, String pspTransactionId, long latencyMs) {
-        PaymentAttempt attempt = updateAttempt(ref, AttemptStatus.SUCCEEDED, category, null, pspTransactionId,
-                latencyMs);
-        Payment payment = payments.findById(ref.paymentId()).orElseThrow();
-        payment.setStatus(PaymentStatus.SUCCEEDED);
-        payment.setWinningAttemptId(attempt.getId());
-        emitTelemetry(payment, attempt);
-        emitStateChanged(payment);
+    public Settled finalizeSucceeded(AttemptRef ref, OutcomeCategory category, String pspTransactionId, long latencyMs) {
+        Payment payment = payments.lockById(ref.paymentId()).orElseThrow();
+        PaymentAttempt attempt = attempts.lockById(ref.attemptId()).orElseThrow();
+        SettlementRules.Outcome outcome = rules.confirmCapture(payment, attempt, pspTransactionId, category, latencyMs);
+        return new Settled(attempt.getStatus(), outcome.refund());
     }
 
-    /** TX-2: hard decline. Attempt HARD_DECLINED, payment DECLINED. No failover follows. */
+    /** TX-2: hard decline. Attempt HARD_DECLINED and, if still PROCESSING, payment DECLINED. */
     @Transactional
-    public void finalizeHardDecline(AttemptRef ref, OutcomeCategory category, String declineCode,
-                                    String pspTransactionId, long latencyMs) {
-        PaymentAttempt attempt = updateAttempt(ref, AttemptStatus.HARD_DECLINED, category, declineCode,
-                pspTransactionId, latencyMs);
-        Payment payment = payments.findById(ref.paymentId()).orElseThrow();
-        payment.setStatus(PaymentStatus.DECLINED);
-        emitTelemetry(payment, attempt);
-        emitStateChanged(payment);
+    public Settled finalizeHardDecline(AttemptRef ref, OutcomeCategory category, String declineCode,
+                                       String pspTransactionId, long latencyMs) {
+        Payment payment = payments.lockById(ref.paymentId()).orElseThrow();
+        PaymentAttempt attempt = attempts.lockById(ref.attemptId()).orElseThrow();
+        if (AttemptRank.canTransition(attempt.getStatus(), AttemptStatus.HARD_DECLINED)) {
+            applyOutcome(attempt, AttemptStatus.HARD_DECLINED, category, declineCode, pspTransactionId, latencyMs);
+            events.attemptTelemetry(payment, attempt);
+        }
+        if (attempt.getStatus() == AttemptStatus.HARD_DECLINED) {
+            declineIfOpen(payment);
+        }
+        return new Settled(attempt.getStatus(), Optional.empty());
     }
 
     /** TX-2: the PSP provably did not charge. Attempt FAILED_RETRYABLE; payment stays PROCESSING. */
     @Transactional
-    public void markRetryable(AttemptRef ref, OutcomeCategory category, String declineCode, Long latencyMs) {
-        PaymentAttempt attempt = updateAttempt(ref, AttemptStatus.FAILED_RETRYABLE, category, declineCode, null,
-                latencyMs);
-        emitTelemetry(payments.findById(ref.paymentId()).orElseThrow(), attempt);
-    }
-
-    /** TX-2: ambiguous outcome. Attempt ATTEMPT_UNKNOWN, committed BEFORE the status inquiry runs. */
-    @Transactional
-    public void markUnknown(AttemptRef ref, String declineCode, long latencyMs) {
-        PaymentAttempt attempt = updateAttempt(ref, AttemptStatus.ATTEMPT_UNKNOWN,
-                OutcomeCategory.AMBIGUOUS_TIMEOUT, declineCode, null, latencyMs);
-        emitTelemetry(payments.findById(ref.paymentId()).orElseThrow(), attempt);
-    }
-
-    /** All failovers used up (or no PSP left): payment FAILED. No money moved on any attempt. */
-    @Transactional
-    public void failPayment(UUID paymentId) {
-        Payment payment = payments.findById(paymentId).orElseThrow();
-        payment.setStatus(PaymentStatus.FAILED);
-        emitStateChanged(payment);
+    public Settled markRetryable(AttemptRef ref, OutcomeCategory category, String declineCode, Long latencyMs) {
+        Payment payment = payments.lockById(ref.paymentId()).orElseThrow();
+        PaymentAttempt attempt = attempts.lockById(ref.attemptId()).orElseThrow();
+        if (AttemptRank.canTransition(attempt.getStatus(), AttemptStatus.FAILED_RETRYABLE)) {
+            applyOutcome(attempt, AttemptStatus.FAILED_RETRYABLE, category, declineCode, null, latencyMs);
+            events.attemptTelemetry(payment, attempt);
+        }
+        return new Settled(attempt.getStatus(), Optional.empty());
     }
 
     /**
-     * Status inquiry also failed: leave the attempt ATTEMPT_UNKNOWN for the reconciliation worker,
-     * park the payment in PENDING_RECONCILIATION and emit {@code payment.reconcile.required}.
+     * TX-2: ambiguous outcome. Attempt ATTEMPT_UNKNOWN, committed BEFORE the status inquiry runs, and
+     * {@code payment.reconcile.required} (AttemptUnknown) is emitted. An attempt that a webhook only
+     * AUTHORIZED is still unknown from the request thread's point of view, so it moves back to
+     * ATTEMPT_UNKNOWN here; anything a webhook already settled for good is left alone.
      */
     @Transactional
-    public void escalateToReconciliation(AttemptRef ref) {
-        PaymentAttempt attempt = attempts.findById(ref.attemptId()).orElseThrow();
+    public Settled markUnknown(AttemptRef ref, String declineCode, long latencyMs) {
+        Payment payment = payments.lockById(ref.paymentId()).orElseThrow();
+        PaymentAttempt attempt = attempts.lockById(ref.attemptId()).orElseThrow();
+        AttemptStatus current = attempt.getStatus();
+        if (current == AttemptStatus.IN_FLIGHT || current == AttemptStatus.AUTHORIZED) {
+            applyOutcome(attempt, AttemptStatus.ATTEMPT_UNKNOWN, OutcomeCategory.AMBIGUOUS_TIMEOUT, declineCode, null,
+                    latencyMs);
+            events.attemptTelemetry(payment, attempt);
+            events.reconcileRequired(payment, attempt, "AttemptUnknown");
+        }
+        return new Settled(attempt.getStatus(), Optional.empty());
+    }
+
+    /** All failovers used up (or no PSP left): payment FAILED, unless someone else settled it meanwhile. */
+    @Transactional
+    public void failPayment(UUID paymentId) {
+        Payment payment = payments.lockById(paymentId).orElseThrow();
+        if (payment.getStatus() == PaymentStatus.PROCESSING) {
+            payment.setStatus(PaymentStatus.FAILED);
+            events.stateChanged(payment);
+        }
+    }
+
+    /** A webhook hard-declined the attempt while the request thread was still working on it. */
+    @Transactional
+    public void declinePaymentIfOpen(UUID paymentId) {
+        declineIfOpen(payments.lockById(paymentId).orElseThrow());
+    }
+
+    /**
+     * Status inquiry also failed: leave the attempt ATTEMPT_UNKNOWN for the reconciliation worker, park
+     * the payment in PENDING_RECONCILIATION and emit {@code payment.reconcile.required}. If a webhook
+     * settled the attempt in the meantime nothing is parked; the caller follows the returned status.
+     */
+    @Transactional
+    public Settled escalateToReconciliation(AttemptRef ref) {
+        Payment payment = payments.lockById(ref.paymentId()).orElseThrow();
+        PaymentAttempt attempt = attempts.lockById(ref.attemptId()).orElseThrow();
+        if (attempt.getStatus() != AttemptStatus.ATTEMPT_UNKNOWN) {
+            return new Settled(attempt.getStatus(), Optional.empty());
+        }
         attempt.setNextReconcileAt(Instant.now().plus(reconcileDelay));
-        Payment payment = payments.findById(ref.paymentId()).orElseThrow();
-        payment.setStatus(PaymentStatus.PENDING_RECONCILIATION);
-        Map<String, Object> event = new LinkedHashMap<>();
-        event.put("paymentId", payment.getId());
-        event.put("attemptId", attempt.getId());
-        event.put("pspId", attempt.getPspId().name());
-        event.put("pspAttemptKey", attempt.getPspAttemptKey());
-        event.put("nextReconcileAt", attempt.getNextReconcileAt().toString());
-        outbox.publish(OutboxWriter.PAYMENT_RECONCILE_REQUIRED, payment.getId(), "ReconcileRequired", event);
-        emitStateChanged(payment);
+        if (payment.getStatus() == PaymentStatus.PROCESSING) {
+            payment.setStatus(PaymentStatus.PENDING_RECONCILIATION);
+            events.stateChanged(payment);
+        }
+        events.reconcileRequired(payment, attempt, "ReconcileRequired");
+        return new Settled(AttemptStatus.ATTEMPT_UNKNOWN, Optional.empty());
     }
 
     // ------------------------------------------------------------------ reads
@@ -164,9 +210,15 @@ public class PaymentTxHelper {
 
     // ------------------------------------------------------------------ internals
 
-    private PaymentAttempt updateAttempt(AttemptRef ref, AttemptStatus status, OutcomeCategory category,
-                                         String declineCode, String pspTransactionId, Long latencyMs) {
-        PaymentAttempt attempt = attempts.findById(ref.attemptId()).orElseThrow();
+    private void declineIfOpen(Payment payment) {
+        if (payment.getStatus() == PaymentStatus.PROCESSING || payment.getStatus() == PaymentStatus.PENDING_RECONCILIATION) {
+            payment.setStatus(PaymentStatus.DECLINED);
+            events.stateChanged(payment);
+        }
+    }
+
+    private static void applyOutcome(PaymentAttempt attempt, AttemptStatus status, OutcomeCategory category,
+                                     String declineCode, String pspTransactionId, Long latencyMs) {
         attempt.setStatus(status);
         attempt.setOutcomeCategory(category);
         attempt.setDeclineCode(declineCode);
@@ -175,42 +227,5 @@ public class PaymentTxHelper {
             attempt.setLatencyMs((int) Math.min(Integer.MAX_VALUE, latencyMs));
         }
         attempt.setNextReconcileAt(null);
-        return attempt;
-    }
-
-    private void emitTelemetry(Payment payment, PaymentAttempt attempt) {
-        Map<String, Object> event = new LinkedHashMap<>();
-        event.put("paymentId", payment.getId());
-        event.put("attemptId", attempt.getId());
-        event.put("attemptNumber", attempt.getAttemptNumber());
-        event.put("pspId", attempt.getPspId().name());
-        event.put("cardBin", payment.getCardBin());
-        event.put("currency", payment.getCurrency());
-        event.put("routingStrategy", payment.getRoutingStrategy());
-        event.put("attemptStatus", attempt.getStatus().name());
-        event.put("outcomeCategory", attempt.getOutcomeCategory() == null ? null : attempt.getOutcomeCategory().name());
-        event.put("declineCode", attempt.getDeclineCode());
-        event.put("latencyMs", attempt.getLatencyMs());
-        outbox.publish(OutboxWriter.PAYMENT_ATTEMPT_TELEMETRY, payment.getId(), "AttemptCompleted", event);
-    }
-
-    private void emitStateChanged(Payment payment) {
-        Map<String, Object> event = new LinkedHashMap<>();
-        event.put("paymentId", payment.getId());
-        event.put("merchantId", payment.getMerchantId());
-        event.put("status", payment.getStatus().name());
-        event.put("winningAttemptId", payment.getWinningAttemptId());
-        event.put("amountMinor", payment.getAmountMinor());
-        event.put("currency", payment.getCurrency());
-        outbox.publish(OutboxWriter.PAYMENT_STATE_CHANGED, payment.getId(), "Payment" + camel(payment.getStatus()),
-                event);
-    }
-
-    private static String camel(PaymentStatus status) {
-        StringBuilder out = new StringBuilder();
-        for (String part : status.name().split("_")) {
-            out.append(part.charAt(0)).append(part.substring(1).toLowerCase());
-        }
-        return out.toString();
     }
 }

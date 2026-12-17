@@ -26,6 +26,18 @@ spring:
           time_zone: UTC
   flyway:
     enabled: true
+  kafka:
+    bootstrap-servers: ${PAYMESH_KAFKA_BOOTSTRAP_SERVERS:localhost:19092}
+    consumer:
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      properties:
+        # Unquotes Debezium's JSON-encoded string headers (traceparent, eventType, id) before trace extraction.
+        interceptor.classes: com.paymesh.messaging.DebeziumHeaderInterceptor
+    listener:
+      # Creates a consumer span per record that continues the W3C traceparent header written by Debezium.
+      observation-enabled: true
 
 paymesh:
   psp:
@@ -37,9 +49,36 @@ paymesh:
     static-priority: PSP_A,PSP_B,PSP_C
     max-failovers: 2
   reconcile:
+    enabled: true
     initial-delay: 5s
+    poll-interval: 2s
+    batch-size: 50
+    lease: 30s
+    backoff: 5s,15s,45s,120s,300s
+  refunds:
+    lease: 30s
+    sweep-interval: 5s
+    backoff: 5s,15s,45s,120s,300s
+  webhooks:
+    # Per-PSP HMAC-SHA256 shared secrets. Dev defaults match psp-simulator.yml; override in production.
+    secrets:
+      PSP_A: ${PAYMESH_WEBHOOK_SECRET_PSP_A:dev-webhook-secret-psp-a}
+      PSP_B: ${PAYMESH_WEBHOOK_SECRET_PSP_B:dev-webhook-secret-psp-b}
+      PSP_C: ${PAYMESH_WEBHOOK_SECRET_PSP_C:dev-webhook-secret-psp-c}
+  messaging:
+    # Consume the Debezium CDC topics from Redpanda (audit log + metrics + trace verification).
+    enabled: ${PAYMESH_MESSAGING_ENABLED:false}
+    group-id: paymesh-audit
+    partitions: 3
 
 management:
+  tracing:
+    sampling:
+      probability: 1.0
+    propagation:
+      type: w3c
+  # OTLP span export is off unless an endpoint is configured, e.g. in docker compose:
+  #   MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT=http://jaeger:4318/v1/traces
   endpoints:
     web:
       exposure:

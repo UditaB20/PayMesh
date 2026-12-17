@@ -59,7 +59,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * responses and status inquiries all happen over real HTTP sockets.
  */
 @Testcontainers
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        // The Milestone 1 gate asserts exact PSP call counts and parked ATTEMPT_UNKNOWN rows, so the
+        // Milestone 2 background workers stay off here (they have their own suites).
+        "paymesh.reconcile.enabled=false",
+        "paymesh.refunds.sweeper-enabled=false",
+        "paymesh.messaging.enabled=false"})
 class PaymentInvariantsIT {
 
     @Container

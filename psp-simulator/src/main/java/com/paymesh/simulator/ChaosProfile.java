@@ -19,14 +19,24 @@ import java.util.Map;
  *                                 persisted, and the caller times out (status inquiry = NOT_FOUND)
  * @param unavailableRate          HTTP 503 without processing (retryable)
  * @param statusInquiryFailureRate status inquiries stall for {@code inquiryStallMs} then 504
- * @param duplicateWebhookRate     reserved for Milestone 2 (webhooks are not emitted yet)
- * @param outOfOrderWebhookRate    reserved for Milestone 2 (webhooks are not emitted yet)
+ * @param duplicateWebhookRate     probability that each webhook is delivered twice (same providerEventId)
+ * @param outOfOrderWebhookRate    probability that a charge's webhooks are delivered in reverse order
+ *                                 (e.g. CAPTURED before AUTHORIZED)
  * @param dropDelayMs              how long a dropped/lost response is held (default 5000)
  * @param inquiryStallMs           how long a failing status inquiry stalls (default 3000)
  * @param binOverrides             per-card-BIN overrides of latency and decline rates
  * @param statusInquiryStatusOverride if set, every status inquiry answers HTTP 200 with this status
  *                                 (e.g. PENDING, PROCESSING, FAILED) instead of the stored truth
  * @param statusInquiryHttpStatus  if set, every status inquiry answers with this HTTP error code (e.g. 503)
+ * @param webhookUrl               where this PSP POSTs signed webhooks; null = the simulator's default
+ *                                 ({@code psp.webhook-base-url}/{pspId}), or no webhooks if that is unset too
+ * @param webhookDelayMs           delay between the event and its webhook delivery
+ * @param ghostCaptureRate         the request looks lost (504 after {@code dropDelayMs}, inquiry says
+ *                                 NOT_FOUND), but the PSP captures it {@code webhookDelayMs} later and sends
+ *                                 a CAPTURED webhook: the split-brain scenario
+ * @param postProcessingLatencyMs  latency added AFTER the charge is persisted and its webhooks are queued,
+ *                                 so webhooks can overtake the synchronous response
+ * @param inquiryLatencyMs         latency added to every status inquiry
  */
 public record ChaosProfile(
         Long baseLatencyMs,
@@ -43,7 +53,12 @@ public record ChaosProfile(
         Long inquiryStallMs,
         Map<String, BinOverride> binOverrides,
         String statusInquiryStatusOverride,
-        Integer statusInquiryHttpStatus) {
+        Integer statusInquiryHttpStatus,
+        String webhookUrl,
+        Long webhookDelayMs,
+        Double ghostCaptureRate,
+        Long postProcessingLatencyMs,
+        Long inquiryLatencyMs) {
 
     public static final long DEFAULT_DROP_DELAY_MS = 5_000;
     public static final long DEFAULT_INQUIRY_STALL_MS = 3_000;
@@ -63,12 +78,17 @@ public record ChaosProfile(
         dropDelayMs = dropDelayMs != null && dropDelayMs > 0 ? dropDelayMs : DEFAULT_DROP_DELAY_MS;
         inquiryStallMs = inquiryStallMs != null && inquiryStallMs > 0 ? inquiryStallMs : DEFAULT_INQUIRY_STALL_MS;
         binOverrides = binOverrides == null ? Map.of() : Map.copyOf(binOverrides);
+        webhookUrl = webhookUrl == null || webhookUrl.isBlank() ? null : webhookUrl;
+        webhookDelayMs = orZero(webhookDelayMs);
+        ghostCaptureRate = orZero(ghostCaptureRate);
+        postProcessingLatencyMs = orZero(postProcessingLatencyMs);
+        inquiryLatencyMs = orZero(inquiryLatencyMs);
     }
 
     /** Healthy PSP: 20ms latency, every authorization captured. */
     public static ChaosProfile healthy() {
         return new ChaosProfile(20L, 20L, null, null, null, null, null, null, null, null, null, null, Map.of(),
-                null, null);
+                null, null, null, null, null, null, null);
     }
 
     private static long orZero(Long v) {
@@ -100,7 +120,12 @@ public record ChaosProfile(
                 inquiryStallMs,
                 Map.of(),
                 statusInquiryStatusOverride,
-                statusInquiryHttpStatus);
+                statusInquiryHttpStatus,
+                webhookUrl,
+                webhookDelayMs,
+                ghostCaptureRate,
+                postProcessingLatencyMs,
+                inquiryLatencyMs);
     }
 
     /** Per-BIN override; {@code null} fields inherit from the PSP-wide profile. */
