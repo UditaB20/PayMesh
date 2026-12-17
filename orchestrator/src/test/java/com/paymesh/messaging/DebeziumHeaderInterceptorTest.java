@@ -26,6 +26,18 @@ class DebeziumHeaderInterceptorTest {
     }
 
     @Test
+    void outboxTraceparentWinsOverOneAddedByProducerInstrumentation() {
+        RecordHeaders headers = new RecordHeaders();
+        headers.add("traceparent", ("\"" + TP + "\"").getBytes(StandardCharsets.UTF_8));
+        headers.add("traceparent", "00-1880ce3ad6cc0628c0d05c4c56a109dc-04e315a7f518cdb3-03".getBytes(StandardCharsets.UTF_8));
+
+        DebeziumHeaderInterceptor.normalize(headers);
+
+        assertThat(headers.headers("traceparent")).hasSize(1);
+        assertThat(new String(headers.lastHeader("traceparent").value(), StandardCharsets.UTF_8)).isEqualTo(TP);
+    }
+
+    @Test
     void ignoresValuesThatAreNotSimpleJsonStrings() {
         assertThat(DebeziumHeaderInterceptor.unquote("\"a\\\"b\"")).isNull();
         assertThat(DebeziumHeaderInterceptor.unquote("\"")).isNull();

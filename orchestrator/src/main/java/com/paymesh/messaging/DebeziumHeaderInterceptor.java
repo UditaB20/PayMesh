@@ -16,7 +16,8 @@ import org.apache.kafka.common.header.Headers;
  * Kafka-client interceptor that turns Debezium Server's JSON-encoded string headers ({@code "00-...-01"},
  * quotes included) back into plain strings. It runs inside {@code poll()}, before Spring Kafka's listener
  * observation reads the W3C {@code traceparent} header, so the consumer span continues the producer's trace.
- * Headers that are already plain are left untouched.
+ * Headers that are already plain are left untouched. If a header appears twice (for example a {@code traceparent}
+ * added by tracing inside Debezium Server's Kafka producer), the JSON-quoted outbox value is kept.
  */
 public class DebeziumHeaderInterceptor implements ConsumerInterceptor<Object, Object> {
 
@@ -32,14 +33,25 @@ public class DebeziumHeaderInterceptor implements ConsumerInterceptor<Object, Ob
 
     static void normalize(Headers headers) {
         for (String name : HEADERS) {
-            Header header = headers.lastHeader(name);
-            if (header == null || header.value() == null) {
-                continue;
+            String chosen = null;
+            String fallback = null;
+            for (Header header : headers.headers(name)) {
+                if (header.value() == null) {
+                    continue;
+                }
+                String raw = new String(header.value(), StandardCharsets.UTF_8);
+                String unquoted = unquote(raw);
+                if (unquoted != null && chosen == null) {
+                    chosen = unquoted;
+                } else if (fallback == null) {
+                    fallback = raw;
+                }
             }
-            String unquoted = unquote(new String(header.value(), StandardCharsets.UTF_8));
-            if (unquoted != null) {
+            // A JSON-quoted value is the one the outbox EventRouter wrote. Any plain duplicate was added
+            // later by producer-side instrumentation and would start a new trace, so the outbox value wins.
+            if (chosen != null) {
                 headers.remove(name);
-                headers.add(name, unquoted.getBytes(StandardCharsets.UTF_8));
+                headers.add(name, chosen.getBytes(StandardCharsets.UTF_8));
             }
         }
     }
