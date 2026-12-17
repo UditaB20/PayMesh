@@ -6,3 +6,14 @@ spring:
   threads:
     virtual:
       enabled: true
+
+psp:
+  webhooks:
+    # HMAC-SHA256 secrets for X-Signature. Dev defaults match the orchestrator's application.yml.
+    secrets:
+      PSP_A: ${PSP_WEBHOOK_SECRET_PSP_A:dev-webhook-secret-psp-a}
+      PSP_B: ${PSP_WEBHOOK_SECRET_PSP_B:dev-webhook-secret-psp-b}
+      PSP_C: ${PSP_WEBHOOK_SECRET_PSP_C:dev-webhook-secret-psp-c}
+    # Default webhook target (PSP X posts to <base-url>/X). Empty = webhooks only when a chaos profile sets webhookUrl.
+    base-url: ${PSP_WEBHOOK_BASE_URL:}
+    max-delivery-attempts: 4

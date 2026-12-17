@@ -23,16 +23,19 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Card-network-facing endpoints of the simulated PSPs. Every authorization honours the
  * {@code Idempotency-Key} header: a replay returns the stored outcome and never charges twice,
- * and status inquiries tell the truth even when the authorize response was dropped.
+ * and status inquiries tell the truth even when the authorize response was dropped. Every new outcome
+ * (and every refund) is also announced through signed webhooks, see {@link WebhookEmitter}.
  */
 @RestController
 @RequestMapping("/psp/{pspId}")
 public class PspController {
 
     private final PspRegistry registry;
+    private final WebhookEmitter webhooks;
 
-    public PspController(PspRegistry registry) {
+    public PspController(PspRegistry registry, WebhookEmitter webhooks) {
         this.registry = registry;
+        this.webhooks = webhooks;
     }
 
     public record AuthorizeRequest(long amountMinor, String currency, String cardBin, String cardToken) {
@@ -69,10 +72,17 @@ public class PspController {
             Thread.sleep(profile.dropDelayMs());
             return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT).body(Map.of("error", "REQUEST_LOST"));
         }
+        threshold += profile.ghostCaptureRate();
+        if (roll < threshold) {
+            // Looks lost (inquiry says NOT_FOUND), but the PSP captures it later and sends CAPTURED.
+            ghostCapture(psp, idempotencyKey, request, profile);
+            Thread.sleep(profile.dropDelayMs());
+            return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT).body(Map.of("error", "REQUEST_LOST"));
+        }
         threshold += profile.timeoutDropRate();
         if (roll < threshold) {
             // Money moves, but the response never makes it back in time.
-            Charge charge = persist(psp, idempotencyKey, request, ChargeStatus.CAPTURED, null, null);
+            Charge charge = settle(psp, profile, idempotencyKey, request, ChargeStatus.CAPTURED, null, null);
             Thread.sleep(profile.dropDelayMs());
             return toResponse(psp, charge);
         }
@@ -81,16 +91,43 @@ public class PspController {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("error", "PSP_UNAVAILABLE"));
         }
         threshold += profile.hardDeclineRate();
+        Charge charge;
         if (roll < threshold) {
-            return toResponse(psp, persist(psp, idempotencyKey, request, ChargeStatus.DECLINED,
-                    DeclineType.HARD, "do_not_honor"));
+            charge = settle(psp, profile, idempotencyKey, request, ChargeStatus.DECLINED, DeclineType.HARD,
+                    "do_not_honor");
+        } else if (roll < threshold + profile.softDeclineRate()) {
+            charge = settle(psp, profile, idempotencyKey, request, ChargeStatus.DECLINED, DeclineType.SOFT,
+                    "issuer_unavailable");
+        } else {
+            charge = settle(psp, profile, idempotencyKey, request, ChargeStatus.CAPTURED, null, null);
         }
-        threshold += profile.softDeclineRate();
-        if (roll < threshold) {
-            return toResponse(psp, persist(psp, idempotencyKey, request, ChargeStatus.DECLINED,
-                    DeclineType.SOFT, "issuer_unavailable"));
+        if (profile.postProcessingLatencyMs() > 0) {
+            Thread.sleep(profile.postProcessingLatencyMs()); // lets webhooks overtake this response
         }
-        return toResponse(psp, persist(psp, idempotencyKey, request, ChargeStatus.CAPTURED, null, null));
+        return toResponse(psp, charge);
+    }
+
+    /** Persists the outcome and, if this call created it, queues its webhooks. */
+    private Charge settle(SimulatedPsp psp, ChaosProfile profile, String key, AuthorizeRequest request,
+                          ChargeStatus status, DeclineType declineType, String declineCode) {
+        Persisted persisted = persist(psp, key, request, status, declineType, declineCode);
+        if (persisted.created()) {
+            webhooks.onChargeChanged(psp, persisted.charge(), profile);
+        }
+        return persisted.charge();
+    }
+
+    private void ghostCapture(SimulatedPsp psp, String key, AuthorizeRequest request, ChaosProfile profile) {
+        Thread.ofVirtual().start(() -> {
+            try {
+                // Materializes after the caller's read timeout AND its status inquiry have both passed.
+                Thread.sleep(profile.dropDelayMs());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            settle(psp, profile, key, request, ChargeStatus.CAPTURED, null, null);
+        });
     }
 
     @GetMapping("/payments/{pspAttemptKey}")
@@ -102,6 +139,9 @@ public class PspController {
         }
         psp.statusInquiries.incrementAndGet();
         ChaosProfile profile = psp.profile();
+        if (profile.inquiryLatencyMs() > 0) {
+            Thread.sleep(profile.inquiryLatencyMs());
+        }
         if (ThreadLocalRandom.current().nextDouble() < profile.statusInquiryFailureRate()) {
             Thread.sleep(profile.inquiryStallMs());
             return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT).body(Map.of("error", "INQUIRY_TIMEOUT"));
@@ -142,24 +182,45 @@ public class PspController {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(Map.of("error", "CHARGE_NOT_REFUNDABLE", "status", charge.status().name()));
         }
+        boolean[] created = {false};
         Refund refund = psp.refunds.computeIfAbsent(idempotencyKey, k -> {
+            created[0] = true;
             psp.charges.computeIfPresent(request.pspAttemptKey(), (key, c) -> c.refunded());
             return new Refund("re_" + UUID.randomUUID(), k, request.pspAttemptKey(), request.amountMinor(),
                     Instant.now());
         });
-        return ResponseEntity.ok(Map.of("refundId", refund.refundId(), "status", "COMPLETED", "replayed", false));
+        if (created[0]) {
+            Charge refunded = psp.charges.get(request.pspAttemptKey());
+            if (refunded != null) {
+                webhooks.onChargeChanged(psp, refunded, psp.profile());
+            }
+        }
+        return ResponseEntity.ok(Map.of("refundId", refund.refundId(), "status", "COMPLETED",
+                "replayed", !created[0]));
     }
 
-    private static Charge persist(SimulatedPsp psp, String key, AuthorizeRequest request, ChargeStatus status,
-                                  DeclineType declineType, String declineCode) {
+    private record Persisted(Charge charge, boolean created) {
+    }
+
+    private static Persisted persist(SimulatedPsp psp, String key, AuthorizeRequest request, ChargeStatus status,
+                                     DeclineType declineType, String declineCode) {
         // computeIfAbsent makes concurrent duplicates with the same key converge on one charge.
-        return psp.charges.computeIfAbsent(key, k -> {
+        boolean[] created = {false};
+        Charge charge = psp.charges.computeIfAbsent(key, k -> {
+            created[0] = true;
             if (status == ChargeStatus.CAPTURED) {
                 psp.captures.incrementAndGet();
             }
             return new Charge(k, psp.pspId().toLowerCase() + "_tx_" + UUID.randomUUID(), status, declineType,
                     declineCode, request.amountMinor(), request.currency(), request.cardBin(), Instant.now());
         });
+        return new Persisted(charge, created[0]);
+    }
+
+    /** Creates a captured charge out of band (used by {@code POST /chaos/{pspId}/emit-webhook}). */
+    static Charge materializeCapture(SimulatedPsp psp, String key, long amountMinor) {
+        return persist(psp, key, new AuthorizeRequest(amountMinor, "INR", "000000", "tok_materialized"),
+                ChargeStatus.CAPTURED, null, null).charge();
     }
 
     private static ResponseEntity<AuthorizeResponse> toResponse(SimulatedPsp psp, Charge charge) {

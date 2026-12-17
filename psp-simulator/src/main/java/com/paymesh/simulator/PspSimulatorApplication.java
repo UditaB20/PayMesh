@@ -2,6 +2,7 @@ package com.paymesh.simulator;
 
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 import org.springframework.context.ConfigurableApplicationContext;
 
 /**
@@ -12,6 +13,7 @@ import org.springframework.context.ConfigurableApplicationContext;
  * {@code application.yml}.
  */
 @SpringBootApplication
+@ConfigurationPropertiesScan
 public class PspSimulatorApplication {
 
     public static final String CONFIG_NAME = "psp-simulator";

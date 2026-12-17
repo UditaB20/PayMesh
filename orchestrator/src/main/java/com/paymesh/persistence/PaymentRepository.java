@@ -3,7 +3,10 @@ package com.paymesh.persistence;
 import java.util.Optional;
 import java.util.UUID;
 
+import jakarta.persistence.LockModeType;
+
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -11,6 +14,15 @@ import org.springframework.data.repository.query.Param;
 public interface PaymentRepository extends JpaRepository<Payment, UUID> {
 
     Optional<Payment> findByMerchantIdAndMerchantIdempotencyKey(String merchantId, String merchantIdempotencyKey);
+
+    /**
+     * Row lock on the parent payment. Every transaction that changes a payment or any of its attempts
+     * takes this lock first (lock order: payment, then attempt), which serializes the request thread,
+     * webhooks, reconciler ticks and refund completion for one payment without deadlocks.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT p FROM Payment p WHERE p.id = :id")
+    Optional<Payment> lockById(@Param("id") UUID id);
 
     /**
      * Race-free idempotent create. If a concurrent request holds an uncommitted row for the same

@@ -60,6 +60,44 @@ public class PspClient {
         }
     }
 
+    /** Outcome of an idempotent compensating refund call. */
+    public record RefundResult(boolean completed, int httpStatus, String refundId, String error) {
+    }
+
+    private record RefundPayload(String pspAttemptKey, long amountMinor) {
+    }
+
+    private record RefundBody(String refundId, String status, String error) {
+    }
+
+    /**
+     * {@code POST /psp/{pspId}/refunds} with a caller-chosen {@code Idempotency-Key}: replays return the
+     * original refund, so this is safe to retry after a crash or timeout.
+     */
+    public RefundResult refund(PspId psp, String idempotencyKey, String pspAttemptKey, long amountMinor) {
+        try {
+            return authorizeClient.post()
+                    .uri("/psp/{pspId}/refunds", psp.name())
+                    .header("Idempotency-Key", idempotencyKey)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(new RefundPayload(pspAttemptKey, amountMinor))
+                    .exchange((request, response) -> {
+                        int status = response.getStatusCode().value();
+                        RefundBody body;
+                        try {
+                            body = response.bodyTo(RefundBody.class);
+                        } catch (RuntimeException e) {
+                            body = null;
+                        }
+                        boolean ok = status == 200 && body != null && "COMPLETED".equals(body.status());
+                        return new RefundResult(ok, status, body == null ? null : body.refundId(),
+                                body == null ? null : body.error());
+                    });
+        } catch (RuntimeException e) {
+            return new RefundResult(false, -1, null, e.getClass().getSimpleName());
+        }
+    }
+
     public StatusInquiryResult inquire(PspId psp, String pspAttemptKey) {
         try {
             return inquiryClient.get()

@@ -1,11 +1,14 @@
-# Milestone 1 stack: PostgreSQL 18 + PSP chaos simulator + orchestrator.
-# Debezium Server, Redpanda, Redis and the OTel stack arrive in Milestones 2 and 3.
+# PayMesh Milestones 1-2: PostgreSQL 18 (logical WAL) -> Debezium Server (outbox EventRouter) -> Redpanda,
+# the PSP chaos simulator (signed webhooks), the orchestrator, and Jaeger for end-to-end traces.
+# Redis and the bandit router arrive in Milestone 3.
 #   docker compose -f infra/docker-compose.yml up --build
+#   Jaeger UI: http://localhost:16686   Redpanda (from the host): localhost:19092
 name: paymesh
 
 services:
   postgres:
     image: postgres:18-alpine
+    # max_slot_wal_keep_size caps the WAL a stalled replication slot may pin (see ADR 002).
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_slot_wal_keep_size=2GB"]
     environment:
       POSTGRES_DB: paymesh
@@ -22,12 +25,54 @@ services:
       timeout: 3s
       retries: 30
 
+  redpanda:
+    image: redpandadata/redpanda:v26.3.2
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  debezium-server:
+    image: quay.io/debezium/server:3.7.1.Final
+    volumes:
+      - ./debezium/application.properties:/debezium/config/application.properties:ro
+      - debezium-data:/debezium/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      orchestrator:
+        condition: service_started
+    # The orchestrator's Flyway migration creates outbox_events / debezium_heartbeat; until it has run,
+    # Debezium exits and is restarted.
+    restart: on-failure
+
+  jaeger:
+    image: jaegertracing/jaeger:2.14.0
+    ports:
+      - "16686:16686" # UI
+      - "4318:4318"   # OTLP/HTTP
+
   psp-simulator:
     build:
       context: ..
       dockerfile: Dockerfile
       args:
         MODULE: psp-simulator
+    environment:
+      # Signed webhooks for PSP X go to <base>/X unless a chaos profile sets webhookUrl.
+      PSP_WEBHOOK_BASE_URL: http://orchestrator:8080/v1/webhooks
     ports:
       - "8081:8081"
 
@@ -42,13 +87,21 @@ services:
       PAYMESH_DB_USER: paymesh
       PAYMESH_DB_PASSWORD: paymesh
       PAYMESH_PSP_BASE_URL: http://psp-simulator:8081
+      PAYMESH_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      PAYMESH_MESSAGING_ENABLED: "true"
+      MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
     ports:
       - "8080:8080"
     depends_on:
       postgres:
         condition: service_healthy
+      redpanda:
+        condition: service_healthy
       psp-simulator:
+        condition: service_started
+      jaeger:
         condition: service_started
 
 volumes:
   pgdata:
+  debezium-data:
