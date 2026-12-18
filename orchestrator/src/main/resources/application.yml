@@ -26,6 +26,12 @@ spring:
           time_zone: UTC
   flyway:
     enabled: true
+  data:
+    redis:
+      host: ${PAYMESH_REDIS_HOST:localhost}
+      port: ${PAYMESH_REDIS_PORT:6379}
+      timeout: 200ms
+      connect-timeout: 500ms
   kafka:
     bootstrap-servers: ${PAYMESH_KAFKA_BOOTSTRAP_SERVERS:localhost:19092}
     consumer:
@@ -46,8 +52,35 @@ paymesh:
     read-timeout: 2000ms
     status-inquiry-timeout: 800ms
   routing:
+    # STATIC | VANILLA_TS | DISCOUNTED_CTX_TS; switch live with PUT /v1/admin/routing-strategy.
+    default-strategy: ${PAYMESH_ROUTING_STRATEGY:DISCOUNTED_CTX_TS}
     static-priority: PSP_A,PSP_B,PSP_C
     max-failovers: 2
+  bandit:
+    enabled: true
+    decay-base: 0.90
+    decay-interval: 10s
+    shrinkage-n: 20
+    exploration-rate: 0.03
+    latency-weight: 0.15
+    latency-cap-ms: 3000
+    fee-weight: 0.05
+    fee-rates:
+      PSP_A: 0.018
+      PSP_B: 0.020
+      PSP_C: 0.022
+    metric-card-bins: 411111,424242,555555
+    dedup-ttl: 24h
+    soften-factor: 0.5
+  breakers:
+    sliding-window-type: COUNT_BASED
+    sliding-window-size: 20
+    minimum-number-of-calls: 10
+    failure-rate-threshold: 50
+    slow-call-duration-threshold: 1500ms
+    slow-call-rate-threshold: 80
+    wait-duration-in-open-state: 10s
+    permitted-calls-in-half-open-state: 5
   reconcile:
     enabled: true
     initial-delay: 5s
@@ -83,3 +116,10 @@ management:
     web:
       exposure:
         include: health,info,metrics,prometheus
+  metrics:
+    distribution:
+      # Histogram buckets for http_server_requests, so Prometheus can compute p50/p95/p99 across instances.
+      percentiles-histogram:
+        http.server.requests: true
+    tags:
+      application: paymesh-orchestrator

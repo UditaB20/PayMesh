@@ -1,8 +1,9 @@
-# PayMesh Milestones 1-2: PostgreSQL 18 (logical WAL) -> Debezium Server (outbox EventRouter) -> Redpanda,
-# the PSP chaos simulator (signed webhooks), the orchestrator, and Jaeger for end-to-end traces.
-# Redis and the bandit router arrive in Milestone 3.
+# PayMesh: PostgreSQL 18 (logical WAL) -> Debezium Server (outbox EventRouter) -> Redpanda, Redis 7 (bandit
+# state), the PSP chaos simulator (signed webhooks), the orchestrator, Jaeger (traces), Prometheus and Grafana.
 #   docker compose -f infra/docker-compose.yml up --build
-#   Jaeger UI: http://localhost:16686   Redpanda (from the host): localhost:19092
+#   Orchestrator: http://localhost:8080   PSP simulator: http://localhost:8081
+#   Grafana: http://localhost:3000 (dashboard "PayMesh overview", anonymous viewer)
+#   Prometheus: http://localhost:9090   Jaeger: http://localhost:16686   Redpanda (from the host): localhost:19092
 name: paymesh
 
 services:
@@ -62,6 +63,43 @@ services:
     # Debezium exits and is restarted.
     restart: on-failure
 
+  redis:
+    image: redis:7-alpine
+    # Bandit posteriors are soft state (they decay within minutes and rebuild from telemetry), so no persistence.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      orchestrator:
+        condition: service_started
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/paymesh-overview.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_started
+
   jaeger:
     image: jaegertracing/jaeger:2.14.0
     ports:
@@ -93,6 +131,7 @@ services:
       PAYMESH_PSP_BASE_URL: http://psp-simulator:8081
       PAYMESH_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
       PAYMESH_MESSAGING_ENABLED: "true"
+      PAYMESH_REDIS_HOST: redis
       MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
     ports:
       - "8080:8080"
@@ -100,6 +139,8 @@ services:
       postgres:
         condition: service_healthy
       redpanda:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       psp-simulator:
         condition: service_started

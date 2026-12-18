@@ -26,11 +26,12 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
-      - name: Pre-pull Testcontainers images (PostgreSQL 18, Redpanda, Debezium Server)
+      - name: Pre-pull Testcontainers images (PostgreSQL 18, Redpanda, Debezium Server, Redis 7)
         run: |
           docker pull postgres:18-alpine
           docker pull redpandadata/redpanda:v26.3.2
           docker pull quay.io/debezium/server:3.7.1.Final
+          docker pull redis:7-alpine
 
       - name: ./gradlew clean check
         run: ./gradlew clean check --console=plain

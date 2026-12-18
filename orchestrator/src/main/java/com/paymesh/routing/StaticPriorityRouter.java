@@ -23,12 +23,17 @@ public class StaticPriorityRouter implements RoutingStrategy {
     }
 
     @Override
-    public String name() {
-        return "STATIC";
+    public RoutingMode mode() {
+        return RoutingMode.STATIC;
     }
 
     @Override
-    public Optional<PspId> select(RoutingContext context, Set<PspId> excluded) {
+    public Optional<Selection> select(RoutingContext context, Set<PspId> excluded) {
+        return firstAllowed(excluded).map(psp -> new Selection(psp, RoutingMode.STATIC, SelectionReason.STATIC));
+    }
+
+    /** The highest-priority PSP not in {@code excluded}; also the fallback when Redis is unreachable. */
+    public Optional<PspId> firstAllowed(Set<PspId> excluded) {
         return priority.stream().filter(psp -> !excluded.contains(psp)).findFirst();
     }
 }

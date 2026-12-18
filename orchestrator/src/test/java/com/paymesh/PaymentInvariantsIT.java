@@ -64,7 +64,10 @@ import static org.assertj.core.api.Assertions.assertThat;
         // Milestone 2 background workers stay off here (they have their own suites).
         "paymesh.reconcile.enabled=false",
         "paymesh.refunds.sweeper-enabled=false",
-        "paymesh.messaging.enabled=false"})
+        "paymesh.messaging.enabled=false",
+        // Exact PSP call counts need the deterministic Milestone 1 router.
+        "paymesh.routing.default-strategy=STATIC",
+        "paymesh.bandit.enabled=false"})
 class PaymentInvariantsIT {
 
     @Container
