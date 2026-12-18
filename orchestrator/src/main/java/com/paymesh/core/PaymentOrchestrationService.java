@@ -12,7 +12,11 @@ import com.paymesh.psp.PspId;
 import com.paymesh.psp.StatusInquiryResult;
 import com.paymesh.reconciliation.CompensatingRefundService;
 import com.paymesh.routing.RoutingContext;
-import com.paymesh.routing.RoutingStrategy;
+import com.paymesh.metrics.PaymeshMetrics;
+import com.paymesh.resilience.PspCircuitBreakers;
+import com.paymesh.routing.PaymentRouter;
+import com.paymesh.routing.RoutingMode;
+import com.paymesh.routing.Selection;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,28 +38,37 @@ public class PaymentOrchestrationService {
     private final PaymentTxHelper tx;
     private final PspClient psp;
     private final OutcomeClassifier classifier;
-    private final RoutingStrategy router;
+    private final PaymentRouter router;
+    private final PspCircuitBreakers breakers;
+    private final PaymeshMetrics metrics;
     private final CompensatingRefundService refunds;
     private final int maxFailovers;
 
     public PaymentOrchestrationService(PaymentTxHelper tx, PspClient psp, OutcomeClassifier classifier,
-                                       RoutingStrategy router, CompensatingRefundService refunds,
+                                       PaymentRouter router, PspCircuitBreakers breakers, PaymeshMetrics metrics,
+                                       CompensatingRefundService refunds,
                                        @Value("${paymesh.routing.max-failovers:2}") int maxFailovers) {
         this.tx = tx;
         this.refunds = refunds;
         this.psp = psp;
         this.classifier = classifier;
         this.router = router;
+        this.breakers = breakers;
+        this.metrics = metrics;
         this.maxFailovers = maxFailovers;
     }
 
     public PaymentView createPayment(PaymentCommand cmd) {
         RoutingContext ctx = new RoutingContext(cmd.cardBin(), cmd.currency(), cmd.amountMinor());
-        PspId first = router.select(ctx, Set.of()).orElseThrow(NoEligiblePspException::new);
+        RoutingMode mode = router.currentMode();
+        Selection first = router.select(mode, ctx, Set.of()).orElseThrow(NoEligiblePspException::new);
 
-        PaymentTxHelper.Reservation reservation = tx.reservePayment(cmd, first, router.name());
+        PaymentTxHelper.Reservation reservation = tx.reservePayment(cmd, first.psp(), mode.name());
         return switch (reservation) {
             case PaymentTxHelper.Existing existing -> {
+                if (first.holdsPermit()) {
+                    breakers.release(first.psp()); // replay: no PSP call is made
+                }
                 if (!existing.payment().samePayloadAs(cmd)) {
                     throw new IdempotencyConflictException(
                             "Idempotency-Key was already used with a different payment payload");
@@ -63,8 +76,11 @@ public class PaymentOrchestrationService {
                 yield existing.payment();
             }
             case PaymentTxHelper.Created created -> {
-                execute(created.attempt(), ctx, cmd);
-                yield tx.load(created.attempt().paymentId());
+                metrics.selection(first, cmd.cardBin());
+                execute(created.attempt(), first, ctx, cmd);
+                PaymentView view = tx.load(created.attempt().paymentId());
+                metrics.payment(view.status().name(), mode);
+                yield view;
             }
         };
     }
@@ -73,11 +89,12 @@ public class PaymentOrchestrationService {
         return tx.load(id);
     }
 
-    private void execute(AttemptRef first, RoutingContext ctx, PaymentCommand cmd) {
+    private void execute(AttemptRef first, Selection firstSelection, RoutingContext ctx, PaymentCommand cmd) {
         PspClient.AuthorizePayload payload = new PspClient.AuthorizePayload(cmd.amountMinor(), cmd.currency(),
                 cmd.cardBin(), cmd.cardToken());
         Set<PspId> tried = EnumSet.noneOf(PspId.class);
         AttemptRef attempt = first;
+        Selection selection = firstSelection;
 
         while (true) {
             tried.add(attempt.psp());
@@ -85,6 +102,9 @@ public class PaymentOrchestrationService {
             // ---- IO phase: no transaction, no connection held.
             PspCallResult call = psp.authorize(attempt.psp(), attempt.pspAttemptKey(), payload);
             Classification outcome = classifier.classify(call);
+            // Breaker + metrics, still outside any transaction. The bandit learns from the telemetry event.
+            breakers.record(attempt.psp(), outcome.category(), call.latencyMs(), selection.holdsPermit());
+            metrics.attemptOutcome(attempt.psp(), outcome.category(), cmd.cardBin());
             log.debug("payment={} attempt={} psp={} outcome={} latency={}ms", attempt.paymentId(),
                     attempt.attemptNumber(), attempt.psp(), outcome.category(), call.latencyMs());
 
@@ -115,17 +135,23 @@ public class PaymentOrchestrationService {
             }
 
             int failoversUsed = attempt.attemptNumber() - 1;
-            Optional<PspId> next = failoversUsed < maxFailovers ? router.select(ctx, tried) : Optional.empty();
+            Optional<Selection> next = failoversUsed < maxFailovers
+                    ? router.select(selection.mode(), ctx, tried) : Optional.empty();
             if (next.isEmpty()) {
                 tx.failPayment(attempt.paymentId());
                 return;
             }
             Optional<AttemptRef> reserved = tx.reserveNextAttempt(attempt.paymentId(), attempt.attemptNumber() + 1,
-                    next.get());
+                    next.get().psp());
             if (reserved.isEmpty()) {
+                if (next.get().holdsPermit()) {
+                    breakers.release(next.get().psp());
+                }
                 return; // the payment was settled concurrently (e.g. a late webhook captured an earlier attempt)
             }
             attempt = reserved.get();
+            selection = next.get();
+            metrics.selection(selection, cmd.cardBin());
         }
     }
 

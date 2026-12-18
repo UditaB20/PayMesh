@@ -54,6 +54,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "paymesh.messaging.enabled=true",
         "paymesh.messaging.group-id=paymesh-it",
+        // Milestone 2 gates assume PSP_A first; the Milestone 3 suite overrides both of these.
+        "paymesh.routing.default-strategy=STATIC",
+        "paymesh.bandit.enabled=false",
         "paymesh.reconcile.initial-delay=500ms",
         "paymesh.reconcile.poll-interval=200ms",
         "paymesh.reconcile.lease=5s",
@@ -78,7 +81,7 @@ public abstract class M2IntegrationSupport {
             .withPassword("paymesh")
             .withCommand("postgres", "-c", "wal_level=logical", "-c", "max_slot_wal_keep_size=2GB");
 
-    static final RedpandaContainer REDPANDA = new RedpandaContainer(REDPANDA_IMAGE)
+    protected static final RedpandaContainer REDPANDA = new RedpandaContainer(REDPANDA_IMAGE)
             .withNetwork(NETWORK)
             .withNetworkAliases("redpanda")
             .withListener("redpanda:19092");

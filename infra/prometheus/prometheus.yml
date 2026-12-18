@@ -1,0 +1,11 @@
+# Scrapes the orchestrator's Micrometer registry (business metrics, Resilience4j breakers, HikariCP,
+# HTTP latency histograms) every 5s.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: paymesh-orchestrator
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["orchestrator:8080"]
