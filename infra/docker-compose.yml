@@ -1,6 +1,7 @@
 # PayMesh: PostgreSQL 18 (logical WAL) -> Debezium Server (outbox EventRouter) -> Redpanda, Redis 7 (bandit
 # state), the PSP chaos simulator (signed webhooks), the orchestrator, Jaeger (traces), Prometheus and Grafana.
 #   docker compose -f infra/docker-compose.yml up --build
+#   Demo console (web UI): http://localhost:8090
 #   Orchestrator: http://localhost:8080   PSP simulator: http://localhost:8081
 #   Grafana: http://localhost:3000 (dashboard "PayMesh overview", anonymous viewer)
 #   Prometheus: http://localhost:9090   Jaeger: http://localhost:16686   Redpanda (from the host): localhost:19092
@@ -145,6 +146,21 @@ services:
       psp-simulator:
         condition: service_started
       jaeger:
+        condition: service_started
+
+  web-ui:
+    # Static demo console. nginx serves infra/web-ui and proxies /api -> orchestrator, /sim -> psp-simulator,
+    # so the browser talks to one origin and the services need no CORS setup.
+    image: nginx:1.30-alpine
+    volumes:
+      - ./web-ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./web-ui:/usr/share/nginx/html:ro
+    ports:
+      - "8090:80"
+    depends_on:
+      orchestrator:
+        condition: service_started
+      psp-simulator:
         condition: service_started
 
 volumes:

@@ -77,6 +77,7 @@ docker compose -f infra/docker-compose.yml up -d --build
 
 | What | Where |
 |---|---|
+| Demo console (web UI) | http://localhost:8090 |
 | Orchestrator API | http://localhost:8080 (`/v1/payments`, `/v1/admin/*`, `/actuator/prometheus`) |
 | PSP simulator and chaos | http://localhost:8081 (`/chaos/{psp}`) |
 | Grafana, "PayMesh overview" | http://localhost:3000 (anonymous viewer) |
@@ -106,6 +107,19 @@ docker run --rm --add-host=host.docker.internal:host-gateway -v "$PWD/load-tests
   grafana/k6:2.4.0 run -e BASE_URL=http://host.docker.internal:8080 -e PSP_URL=http://host.docker.internal:8081 \
   contention-idempotency.js
 ```
+
+### Demo console
+
+http://localhost:8090 is a small static page (`infra/web-ui`, served by nginx, no build step) for driving the
+stack by hand. nginx proxies `/api/*` to the orchestrator and `/sim/*` to the simulator, so no CORS setup is needed.
+
+- **Checkout**: `POST /v1/payments` with an `Idempotency-Key` (new per payment, or untick to replay the same key and
+  see the stored response, or the `409` when the payload changes). Shows the status, attempts and raw response.
+- **Traffic burst**: N payments at a chosen concurrency over a list of BINs, with the share of first-choice PSP per BIN.
+- **Routing**: view and switch the strategy, and reset routing state (bandit keys and breakers).
+- **Circuit breakers** and **bandit state** (posteriors per key), refreshed every 2 s.
+- **PSP chaos**: presets or a JSON profile per PSP (`PUT /chaos/{psp}`), clear one PSP, reset all (`DELETE /chaos`),
+  and the simulator's counters.
 
 Tests: `./gradlew clean check` (Docker is needed for Testcontainers).
 
@@ -201,6 +215,7 @@ _Machine:_ _paste CPU / RAM / OS_. _Grafana screenshot of the run:_ _add `docs/i
 | Resilience4j | `resilience4j-circuitbreaker` + `resilience4j-micrometer` 2.4.0, programmatic (no starter, no AOP) |
 | Observability | Micrometer + `prom/prometheus:v3.17.0` + `grafana/grafana:13.4.0`; OpenTelemetry to Jaeger `2.14.0` |
 | Load tests | `grafana/k6:2.4.0` |
+| Demo console | `nginx:1.30-alpine` serving plain HTML/JS (`infra/web-ui`) |
 | Gradle | 9.9.4 wrapper, Kotlin DSL |
 
 ## Modules
@@ -220,6 +235,7 @@ orchestrator/        :8080  Spring Boot service
   psp/               PspClient (500ms connect, 2000ms read, 800ms inquiry)
   resources/         db/migration V1, V2; redis/bandit-update.lua, bandit-read.lua, bandit-soften.lua
 psp-simulator/       :8081  PSP_A / PSP_B / PSP_C with /chaos fault injection and signed webhooks
+infra/web-ui/        :8090  demo console (static page + nginx proxy to both services)
 infra/               docker-compose.yml, debezium/, prometheus/, grafana/ (provisioning + dashboard JSON)
 load-tests/          k6 scripts + run-comparison.sh
 docs/adr/            ADR 001-003

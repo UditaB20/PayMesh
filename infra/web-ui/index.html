@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PayMesh demo console</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">PayMesh <span>demo console</span></div>
+  <div class="health">
+    <span class="dot" id="health-orch"></span> Orchestrator
+    <span class="dot" id="health-sim"></span> PSP simulator
+    <label class="toggle"><input type="checkbox" id="auto-refresh" checked> Auto-refresh (2 s)</label>
+    <button class="ghost" id="refresh-now" type="button">Refresh</button>
+  </div>
+</header>
+
+<main class="grid">
+  <!-- Left column: payments -->
+  <section class="col">
+    <div class="card">
+      <h2>Checkout</h2>
+      <form id="checkout" autocomplete="off">
+        <div class="row">
+          <label>Amount
+            <input id="amount" type="number" min="0.01" step="0.01" value="499.00" required>
+          </label>
+          <label>Currency
+            <input id="currency" value="INR" maxlength="3" pattern="[A-Z]{3}" required>
+          </label>
+        </div>
+        <div class="row">
+          <label>Card BIN
+            <input id="bin" value="411111" list="bins" pattern="\d{6}" maxlength="6" required>
+            <datalist id="bins">
+              <option value="411111">Visa test BIN (brownout target)</option>
+              <option value="424242">Visa test BIN</option>
+              <option value="555555">Mastercard test BIN</option>
+            </datalist>
+          </label>
+          <label>Card token
+            <input id="token" value="tok_demo" maxlength="128" required>
+          </label>
+        </div>
+        <div class="row">
+          <label>Merchant ID
+            <input id="merchant" value="m1" maxlength="64" required>
+          </label>
+          <label>Idempotency-Key
+            <span class="inline">
+              <input id="idem" maxlength="128" required>
+              <button class="ghost small" id="new-key" type="button" title="Generate a new key">New</button>
+            </span>
+          </label>
+        </div>
+        <label class="check"><input type="checkbox" id="auto-key" checked> New Idempotency-Key after each payment
+          (untick to replay the same key)</label>
+        <div class="actions">
+          <button id="pay" type="submit">Pay</button>
+          <span class="muted" id="pay-hint"></span>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Result</h2>
+      <div id="result" class="muted">No payment yet.</div>
+    </div>
+
+    <div class="card">
+      <h2>Traffic burst</h2>
+      <p class="muted">Sends many payments with fresh keys so the bandit has something to learn from.
+        BINs are drawn from the list below.</p>
+      <div class="row">
+        <label>Payments <input id="burst-n" type="number" min="1" max="2000" value="50"></label>
+        <label>Concurrency <input id="burst-c" type="number" min="1" max="32" value="4"></label>
+        <label>BINs <input id="burst-bins" value="411111,424242"></label>
+      </div>
+      <div class="actions">
+        <button id="burst-start" type="button">Start burst</button>
+        <button id="burst-stop" type="button" class="ghost" disabled>Stop</button>
+        <span class="muted" id="burst-progress"></span>
+      </div>
+      <div id="burst-summary"></div>
+    </div>
+
+    <div class="card">
+      <h2>Recent payments</h2>
+      <table class="tbl">
+        <thead><tr><th>Time</th><th>HTTP</th><th>Status</th><th>BIN</th><th>Strategy</th><th>Attempts</th><th>Key</th></tr></thead>
+        <tbody id="recent"><tr><td colspan="7" class="muted">None yet.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Right column: routing and chaos -->
+  <section class="col">
+    <div class="card">
+      <h2>Routing strategy</h2>
+      <div class="seg" id="strategies"></div>
+      <p class="muted small-text" id="strategy-meta"></p>
+      <div class="actions">
+        <button class="danger" id="reset-routing" type="button">Reset routing state</button>
+        <span class="muted small-text">Deletes all bandit keys in Redis and closes every breaker.</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Circuit breakers</h2>
+      <div class="breakers" id="breakers"></div>
+    </div>
+
+    <div class="card">
+      <h2>Bandit state</h2>
+      <p class="muted small-text">Beta posteriors as last written to Redis. The router applies time decay when it reads them,
+        so the live values are a little closer to the prior. Mean = &alpha; / (&alpha; + &beta;).</p>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead><tr><th>Scope</th><th>Context</th><th>PSP</th><th>&alpha;</th><th>&beta;</th><th>Mean</th><th>EMA latency</th><th>Updated</th></tr></thead>
+          <tbody id="bandit"><tr><td colspan="8" class="muted">Loading&hellip;</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>PSP chaos</h2>
+      <div class="seg" id="chaos-psp"></div>
+      <div class="presets">
+        <span class="muted small-text">Presets:</span>
+        <button class="ghost small" type="button" data-preset="healthy">Healthy</button>
+        <button class="ghost small" type="button" data-preset="brownout">Brownout BIN 411111</button>
+        <button class="ghost small" type="button" data-preset="slow">Slow (1.5 s)</button>
+        <button class="ghost small" type="button" data-preset="flaky">Flaky (40% 503)</button>
+        <button class="ghost small" type="button" data-preset="outage">Outage (100% 503)</button>
+        <button class="ghost small" type="button" data-preset="timeouts">Timeouts (30% captured, dropped)</button>
+        <button class="ghost small" type="button" data-preset="webhooks">Duplicate + reordered webhooks</button>
+      </div>
+      <textarea id="chaos-json" spellcheck="false" rows="12"></textarea>
+      <div class="actions">
+        <button id="chaos-apply" type="button">Apply to <span id="chaos-target">PSP_A</span></button>
+        <button class="ghost" id="chaos-load" type="button">Load current</button>
+        <button class="ghost" id="chaos-clear" type="button">Clear this PSP</button>
+        <button class="danger" id="chaos-reset-all" type="button">Reset all PSPs</button>
+      </div>
+      <p class="muted small-text">Omitted fields mean "no fault". "Clear" puts back the healthy profile (20 ms, no faults);
+        "Reset all" also makes the simulator forget its charges.</p>
+      <h3>Simulator counters</h3>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead><tr><th>PSP</th><th>Authorize</th><th>Captured</th><th>Declined</th><th>Inquiries</th><th>Webhooks</th><th>Dup</th><th>Reordered</th></tr></thead>
+          <tbody id="sim-stats"><tr><td colspan="8" class="muted">Loading&hellip;</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>
