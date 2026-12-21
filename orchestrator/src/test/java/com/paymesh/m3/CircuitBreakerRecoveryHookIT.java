@@ -46,8 +46,9 @@ class CircuitBreakerRecoveryHookIT extends M3IntegrationSupport {
         assertThat(a.getState()).isEqualTo(CircuitBreaker.State.OPEN); // all sent within the 2s open window
         assertThat(whileOpen).allSatisfy(id -> assertThat(firstPsp(id)).isNotEqualTo("PSP_A"));
 
-        // Let telemetry settle, then remember PSP_A's beta.
-        awaitBanditObservations(before + attemptCount(tripping) + attemptCount(whileOpen));
+        // Let telemetry settle (all of it, not only a count that other traffic could satisfy), then remember
+        // PSP_A's beta.
+        awaitBanditQuiet(before + attemptCount(tripping) + attemptCount(whileOpen));
         double globalBeta = beta(BanditStore.globalKey(PspId.PSP_A));
         double softenedBefore = counterSum("paymesh_bandit_soften_total");
 

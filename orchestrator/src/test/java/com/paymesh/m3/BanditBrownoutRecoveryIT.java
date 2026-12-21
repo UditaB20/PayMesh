@@ -8,6 +8,7 @@ import java.util.concurrent.Callable;
 
 import com.paymesh.core.OutcomeCategory;
 import com.paymesh.psp.PspId;
+import com.paymesh.routing.bandit.BanditStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -28,12 +29,20 @@ class BanditBrownoutRecoveryIT extends M3IntegrationSupport {
     /** Healthy is not perfect: real PSPs soft-decline a few percent of authorizations. */
     static final Map<String, Object> HEALTHY = Map.of("baseLatencyMs", 20, "softDeclineRate", 0.03);
 
-    record Run(List<String> bin411First, List<String> bin424First, int shiftedAfter) {
+    record Run(List<String> bin411First, List<String> bin424First, int shiftedAfter, String diagnostics) {
     }
+
+    /** Breaker transitions and their time since the current run started, for failure messages. */
+    private final List<String> transitions = java.util.Collections.synchronizedList(new ArrayList<>());
+    private volatile long runStartedNanos;
 
     @Test
     @DisplayName("Gate M3-2: DISCOUNTED_CTX_TS moves BIN 411111 off a browned-out PSP_A far faster than VANILLA_TS, keeps 424242 on PSP_A, and recovers")
     void discountedContextualBeatsVanillaOnABinBrownout() throws Exception {
+        for (PspId psp : PspId.values()) {
+            breakers.breaker(psp).getEventPublisher().onStateTransition(e -> transitions.add(String.format("%.1fs %s %s",
+                    (System.nanoTime() - runStartedNanos) / 1e9, psp, e.getStateTransition())));
+        }
         Run vanilla = brownout("VANILLA_TS");
         Run discounted = brownout("DISCOUNTED_CTX_TS");
 
@@ -45,11 +54,12 @@ class BanditBrownoutRecoveryIT extends M3IntegrationSupport {
                 discounted.shiftedAfter(), 100 * share(vanilla.bin424First().subList(vanilla.bin424First().size() / 2,
                         vanilla.bin424First().size()), "PSP_A"), 100 * discounted424OnA);
 
-        assertThat(discounted.shiftedAfter()).as("discounted shift point").isBetween(0, 60);
+        assertThat(discounted.shiftedAfter()).as("discounted shift point (%s)", discounted.diagnostics()).isBetween(0, 60);
         if (vanilla.shiftedAfter() >= 0) {
             assertThat(discounted.shiftedAfter()).isLessThanOrEqualTo(vanilla.shiftedAfter() / 2);
         }
-        assertThat(discounted424OnA).as("BIN 424242 share on PSP_A under DISCOUNTED_CTX_TS").isGreaterThanOrEqualTo(0.70);
+        assertThat(discounted424OnA).as("BIN 424242 share on PSP_A under DISCOUNTED_CTX_TS (%s)", discounted.diagnostics())
+                .isGreaterThanOrEqualTo(0.70);
 
         // Recovery: PSP_A heals. Its bad BIN window fades (read-time decay) and the exploration floor feeds it fresh
         // successes, so PSP_A is back in the rotation for BIN 411111 instead of being starved.
@@ -85,6 +95,8 @@ class BanditBrownoutRecoveryIT extends M3IntegrationSupport {
         awaitBanditQuiet(0); // late telemetry from the previous run must not land after the reset
         admin("POST", "/reset-routing-state", null);
         setStrategy(strategy);
+        transitions.clear();
+        runStartedNanos = System.nanoTime();
         for (String psp : PSPS) {
             chaos(psp, HEALTHY);
         }
@@ -120,7 +132,16 @@ class BanditBrownoutRecoveryIT extends M3IntegrationSupport {
                 JOIN payments p ON p.id = a.payment_id
                 WHERE a.psp_id = 'PSP_A' AND p.routing_strategy = :s AND p.created_at > now() - interval '90 seconds'
                 GROUP BY 1 ORDER BY 1""").param("s", strategy).query().listOfRows());
-        return new Run(first411, first424, shiftedAfter);
+        String diagnostics = String.format("%s run took %.1fs; 411111 first PSPs %s; 424242 first PSPs %s; "
+                        + "breaker transitions %s; PSP_A 424242 ctx %s; PSP_A global %s; PSP_B 424242 ctx %s",
+                strategy, (System.nanoTime() - runStartedNanos) / 1e9, compact(first411), compact(first424),
+                List.copyOf(transitions), hash(BanditStore.ctxKey("424242", "INR", PspId.PSP_A)),
+                hash(BanditStore.globalKey(PspId.PSP_A)), hash(BanditStore.ctxKey("424242", "INR", PspId.PSP_B)));
+        return new Run(first411, first424, shiftedAfter, diagnostics);
+    }
+
+    private static String compact(List<String> psps) {
+        return String.join("", psps.stream().map(p -> p.substring(4)).toList());
     }
 
     /** 10 payments: positions 0-2 and 5-7 are BIN 411111 (60%), the rest 424242. */
