@@ -3,7 +3,8 @@ FROM eclipse-temurin:25-jdk AS build
 WORKDIR /src
 COPY gradlew settings.gradle.kts build.gradle.kts gradle.properties ./
 COPY gradle ./gradle
-RUN ./gradlew --version --no-daemon
+# Strip CR line endings and restore the exec bit, in case the checkout came from Windows.
+RUN sed -i 's/\r$//' gradlew && chmod +x gradlew && ./gradlew --version --no-daemon
 COPY orchestrator ./orchestrator
 COPY psp-simulator ./psp-simulator
 ARG MODULE

@@ -1,0 +1,11 @@
+# Keep Unix scripts LF on every OS. Windows checkouts with core.autocrlf=true otherwise turn
+# gradlew into CRLF, and the Linux build container fails with "./gradlew: not found".
+* text=auto
+gradlew text eol=lf
+*.sh text eol=lf
+*.lua text eol=lf
+Dockerfile text eol=lf
+*.properties text eol=lf
+*.yml text eol=lf
+*.bat text eol=crlf
+*.jar binary
