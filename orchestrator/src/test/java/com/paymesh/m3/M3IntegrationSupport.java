@@ -79,6 +79,9 @@ public abstract class M3IntegrationSupport extends M2IntegrationSupport {
 
     @BeforeEach
     void resetRoutingState() throws Exception {
+        // Telemetry still trailing in from the previous test would land after the reset, pollute this test's
+        // posteriors and inflate the bandit update counters it waits on. Drain it first.
+        awaitBanditQuiet(0);
         HttpResponse<String> r = admin("POST", "/reset-routing-state", null);
         assertThat(r.statusCode()).isEqualTo(200);
         setStrategy("DISCOUNTED_CTX_TS");
