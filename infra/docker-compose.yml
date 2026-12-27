@@ -3,7 +3,7 @@
 #   docker compose -f infra/docker-compose.yml up --build
 #   Orchestrator: http://localhost:8080   PSP simulator: http://localhost:8081
 #   Grafana: http://localhost:3000 (dashboard "PayMesh overview", anonymous viewer)
-#   Prometheus: http://localhost:9090   Jaeger: http://localhost:16686   Redpanda (from the host): localhost:19092
+#   Prometheus: http://localhost:9190   Jaeger: http://localhost:16686   Redpanda (from the host): localhost:19092
 name: paymesh
 
 services:
@@ -80,7 +80,7 @@ services:
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9090:9090"
+      - "${PROMETHEUS_PORT:-9190}:9090"
     depends_on:
       orchestrator:
         condition: service_started
@@ -133,6 +133,7 @@ services:
       PAYMESH_MESSAGING_ENABLED: "true"
       PAYMESH_REDIS_HOST: redis
       MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
+      MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED: "false"
     ports:
       - "8080:8080"
     depends_on:

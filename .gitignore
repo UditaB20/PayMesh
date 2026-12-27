@@ -7,3 +7,20 @@ build/
 out/
 *.log
 .DS_Store
+
+# Local sandbox secrets (keep .example tracked)
+infra/.env.sandbox
+.env
+.env.*
+!infra/.env.sandbox.example
+
+# Local Gradle user home used for builds in this workspace
+.gradle-user-home/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Local archives
+*.zip
