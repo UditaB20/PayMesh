@@ -71,6 +71,9 @@ The checkout path does one Redis read, one or more PSP calls, and short JDBC tra
 
 ## Quickstart
 
+The base Compose file runs PayMesh in simulator mode and needs no PSP credentials. See
+[README-REAL-PSPS.md](README-REAL-PSPS.md) for Live Sandbox setup with PayPal, Braintree, and Square.
+
 ```bash
 docker compose -f infra/docker-compose.yml up -d --build
 ```
@@ -80,7 +83,7 @@ docker compose -f infra/docker-compose.yml up -d --build
 | Orchestrator API | http://localhost:8080 (`/v1/payments`, `/v1/admin/*`, `/actuator/prometheus`) |
 | PSP simulator and chaos | http://localhost:8081 (`/chaos/{psp}`) |
 | Grafana, "PayMesh overview" | http://localhost:3000 (anonymous viewer) |
-| Prometheus | http://localhost:9090 |
+| Prometheus | http://localhost:9190 |
 | Jaeger traces | http://localhost:16686 |
 | Redpanda from the host | `localhost:19092` |
 
